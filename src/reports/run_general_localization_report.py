@@ -15,6 +15,7 @@ import numpy as np
 
 from src.mzsgo_fa_case_study import extract
 from src.mzsgo_fa_case_study.select_cases import load_evaluation
+from src.mzsgo_fa_benchmark import fa_scoring
 from src.reports import evaluate_general_region_localization as localization
 from src.reports.localization_metrics import (
     THRESHOLDS, choose_window, evaluate_pair, protein_statistics, reference_alternatives, summarize,
@@ -53,7 +54,9 @@ def signature(data, cases, args):
         "go_bank_sha256": metrics["bank_sha256"],
         "annotations_sha256": metrics["annotation_sha256"],
         "raw_scoring_runtime": metrics["scoring_runtime"],
-        "capture_source_sha256": {module.__name__: extract.sha256(module.__file__) for module in (extract, localization)},
+        "capture_source_sha256": {module.__name__: extract.sha256(module.__file__)
+                                  for module in (extract, localization, fa_scoring)},
+        "historical_config_sha256": extract.sha256(args.config_source) if args.config_source else None,
         "replay_device_type": args.device.split(":")[0],
         "targets": [[case["case_id"], case["protein_row"], case["go_column"]] for case in cases],
     }
@@ -336,6 +339,8 @@ def main(argv=None):
         required.extend(Path(info["cohort_dir"]) / name for name in (
             "split_audit.json", "general_test_proteins.tsv", "general_test_positive_pairs.tsv",
         ))
+        if info.get("config_source"):
+            required.append(Path(info["config_source"]))
     missing_inputs = [str(path) for path in required if not path.is_file()]
     if missing_inputs:
         raise SystemExit("Missing report inputs:\n" + "\n".join(missing_inputs))
@@ -383,7 +388,7 @@ def main(argv=None):
         cases = [case for case in cases if case["case_id"] in groups]
         args = SimpleNamespace(branch=branch, root=Path(config["data_root"]),
                                repo_root=Path(config["repo_root"]), device=info.get("device", "cuda:0"),
-                               checkpoint=info.get("checkpoint"))
+                               checkpoint=info.get("checkpoint"), config_source=info.get("config_source"))
         window_file, manifest = cache_windows(cache / branch.lower(), raw, cases, args, preflight_batches)
         rows, examples[branch] = extract_pair_rows(branch, window_file, cases, groups)
         pair_rows.extend(rows)

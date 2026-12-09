@@ -117,13 +117,23 @@ def compare_windows(captured, records, mass):
 
 
 def replay(args, data, cases, on_batch):
+    config_source = getattr(args, "config_source", None)
+    if config_source:
+        from src.mzsgo_fa_benchmark.fa_scoring import isolated_b3_imports
+
+        with isolated_b3_imports():
+            return replay_original_batches(args, data, cases, on_batch, config_source=config_source)
+    return replay_original_batches(args, data, cases, on_batch)
+
+
+def replay_original_batches(args, data, cases, on_batch, *, config_source=None):
     from src.mzsgo_fa_benchmark.evaluate_test import prepare_cohort
     from src.mzsgo_fa_benchmark.fa_scoring import inspect_checkpoint, prepare_base_resources, score_test
 
     metrics = data["metrics"]
     checkpoint = args.checkpoint or metrics["checkpoint"]
     require(sha256(checkpoint) == metrics["checkpoint_sha256"], "Checkpoint differs from the original RAW evaluation")
-    bundle = inspect_checkpoint(checkpoint, args.repo_root, args.branch)
+    bundle = inspect_checkpoint(checkpoint, args.repo_root, args.branch, config_source=config_source)
     resources = prepare_base_resources(bundle, args.root)
     cfg, meta = bundle["cfg"], bundle["meta"]
     selection = meta.get("selection", {})

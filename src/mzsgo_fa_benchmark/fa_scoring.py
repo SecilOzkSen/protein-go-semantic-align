@@ -8,9 +8,11 @@ against the base bank and supplies the complete, ordered test cohort.
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import importlib
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -67,7 +69,31 @@ def _input_path(bundle, root, config_key):
     return root / path
 
 
-def inspect_checkpoint(checkpoint_path, repo_root, expected_branch):
+@contextmanager
+def isolated_b3_imports():
+    """Keep one replay's B3-FA modules out of subsequent branch replays."""
+    package = importlib.import_module(PACKAGE)
+    prefix = PACKAGE + "."
+    modules = {name: module for name, module in sys.modules.items() if name.startswith(prefix)}
+    attributes = vars(package).copy()
+
+    def clear():
+        for name in [key for key in sys.modules if key.startswith(prefix)]:
+            del sys.modules[name]
+            child = name[len(prefix):]
+            if "." not in child:
+                vars(package).pop(child, None)
+
+    clear()
+    try:
+        yield
+    finally:
+        clear()
+        sys.modules.update(modules)
+        vars(package).update(attributes)
+
+
+def inspect_checkpoint(checkpoint_path, repo_root, expected_branch, *, config_source=None):
     """Read a FA checkpoint through its exact package and adjacent manifest.
 
     The public checkpoint reader validates the package-specific format. Four
@@ -90,7 +116,7 @@ def inspect_checkpoint(checkpoint_path, repo_root, expected_branch):
         expected = stored.get(filename)
         _require(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected),
                  f"Manifest lacks source SHA256 for {filename}")
-        path = package_dir / filename
+        path = Path(config_source).resolve() if filename == "config.py" and config_source else package_dir / filename
         _require(path.is_file(), f"Install the original B3-FA package first: {path}")
         actual = _sha256(path)
         _require(actual == expected, f"B3-FA source SHA256 differs from training: {filename}")
@@ -100,9 +126,20 @@ def inspect_checkpoint(checkpoint_path, repo_root, expected_branch):
         sys.path.insert(0, str(repo_root))
     importlib.invalidate_caches()
     modules = {}
+    if config_source:
+        name = PACKAGE + ".config"
+        _require(name not in sys.modules, "Isolate branch imports before loading a historical config")
+        path = Path(checked_files["config.py"]["path"])
+        source = path.read_bytes()
+        _require(hashlib.sha256(source).hexdigest() == checked_files["config.py"]["expected_sha256"],
+                 "Historical config changed before import")
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        exec(compile(source, str(path), "exec"), module.__dict__)
     for filename in (*CRITICAL_SOURCE_FILES, "data.py"):
         module = importlib.import_module(PACKAGE + "." + filename[:-3])
-        _require(Path(module.__file__).resolve() == (package_dir / filename).resolve(),
+        _require(Path(module.__file__).resolve() == Path(checked_files[filename]["path"]).resolve(),
                  f"Imported B3-FA {filename} from another repository")
         modules[filename[:-3]] = module
     checkpoint_sha = _sha256(checkpoint_path)
