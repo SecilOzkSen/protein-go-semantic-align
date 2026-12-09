@@ -1,0 +1,33 @@
+{
+  "repo_root": "/workspace/protein-go-semantic-align",
+  "data_root": "/workspace/MZSGO_temporal",
+  "references": "/workspace/MZSGO_temporal/analysis/general_reference_regions/reference_regions.tsv",
+  "reference_audit": "/workspace/MZSGO_temporal/analysis/general_reference_regions/reference_coverage_by_evidence.json",
+  "reference_exclusions": "/workspace/MZSGO_temporal/analysis/general_reference_regions/excluded_reference_candidates.tsv",
+  "interpro_scan_status": "/workspace/MZSGO_temporal/analysis/general_reference_regions/interpro_scan_status.tsv",
+  "sequence_audit": "/workspace/MZSGO_temporal/analysis/general_benchmark_sequences/sequence_audit.json",
+  "reference_search_status": null,
+  "reference_grouping_policy": "source_record_max_overlap_v1",
+  "window_cache_dir": "/workspace/MZSGO_temporal/analysis/general_localization_window_cache",
+  "output_dir": "/workspace/MZSGO_temporal/analysis/general_localization_report",
+  "seed": 42,
+  "bootstrap_repeats": 5000,
+  "preflight_batches": 2,
+  "branches": {
+    "MF": {
+      "raw_dir": "/workspace/MZSGO_temporal/analysis/mf_b3_fa_general_raw",
+      "cohort_dir": "/workspace/MZSGO_temporal/analysis/mf_general_test_cohort",
+      "device": "cuda:0"
+    },
+    "BP": {
+      "raw_dir": "/workspace/MZSGO_temporal/analysis/bp_b3_fa_general_raw",
+      "cohort_dir": "/workspace/MZSGO_temporal/analysis/bp_general_test_cohort",
+      "device": "cuda:0"
+    },
+    "CC": {
+      "raw_dir": "/workspace/MZSGO_temporal/analysis/cc_b3_fa_general_raw",
+      "cohort_dir": "/workspace/MZSGO_temporal/analysis/cc_general_test_cohort",
+      "device": "cuda:0"
+    }
+  }
+}
