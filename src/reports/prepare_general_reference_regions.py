@@ -168,9 +168,12 @@ def main(argv=None):
                         help="Recovery audit (default: sequence_audit.json next to the export)")
     parser.add_argument("--interproscan-xml", required=True, type=Path, nargs="+")
     parser.add_argument("--interpro2go", required=True, type=Path)
-    parser.add_argument("--experimental-tsv", required=True, type=Path,
-                        help=f"Curated TSV with columns {', '.join(EXPERIMENT_COLUMNS)}. "
-                             "Assessment is supported or ambiguous. Hash the source coordinate sequence as uppercase residues.")
+    experimental = parser.add_mutually_exclusive_group(required=True)
+    experimental.add_argument("--experimental-tsv", type=Path,
+                              help=f"Curated TSV with columns {', '.join(EXPERIMENT_COLUMNS)}. "
+                                   "Assessment is supported or ambiguous. Hash the source coordinate sequence as uppercase residues.")
+    experimental.add_argument("--interpro-only", action="store_true",
+                              help="Prepare preliminary InterPro references. Experimental coverage is not assessed.")
     parser.add_argument("--label-gaf", action="append", nargs=2, metavar=("BRANCH", "PATH"), default=[],
                         help="Use only a verified upstream source of that branch's General gold labels. Repeat for multiple inputs.")
     parser.add_argument("--model-links", type=Path,
@@ -232,8 +235,8 @@ def main(argv=None):
         }
         references[tuple(row[column] for column in REFERENCE_COLUMNS)] = row
 
-    for pid, external_id, go, start, end, digest, source, record, publication, link, assessment in read_tsv(
-            args.experimental_tsv, EXPERIMENT_COLUMNS):
+    experiments = () if args.interpro_only else read_tsv(args.experimental_tsv, EXPERIMENT_COLUMNS)
+    for pid, external_id, go, start, end, digest, source, record, publication, link, assessment in experiments:
         go = canonical_go(go)
         if pid not in by_protein:
             continue
@@ -258,10 +261,12 @@ def main(argv=None):
                 accept(branch, pid, go, start, end, source, record, EXPERIMENTAL, link,
                        publication=publication)
 
-    verified_scans = set()
+    verified_scans, scan_mismatches = set(), set()
     for path in args.interproscan_xml:
         source = f"InterProScan:{path.resolve()}"
         for pid, entry, kind, signature, spans, reason in interpro_matches(path, sequences, verified_scans):
+            if reason == "interproscan_sequence_mismatch":
+                scan_mismatches.add(pid)
             record = ":".join((entry, signature, ",".join(f"{start}-{end}" for start, end in spans)))
             for branch, positive in by_protein[pid].items():
                 matching = positive & interpro2go.get(entry, set())
@@ -287,13 +292,23 @@ def main(argv=None):
     audit_columns = ("branch", "protein_id", "go_id", "evidence_type", "source", "record_id", "reason", "detail")
     write_tsv(out / "excluded_reference_candidates.tsv", audit_columns,
               (dict(zip(audit_columns, row)) for row in sorted(ambiguous)))
-    input_paths = [args.benchmark_fasta, sequence_audit_path, args.interpro2go, args.experimental_tsv, *args.interproscan_xml,
+    write_tsv(out / "interpro_scan_status.tsv", ("branch", "protein_id", "status"), (
+        {"branch": branch, "protein_id": pid,
+         "status": ("verified_scan" if pid in verified_scans else "sequence_mismatch" if pid in scan_mismatches
+                    else "scan_unverified")}
+        for pid in sorted(by_protein) for branch in sorted(by_protein[pid])
+    ))
+    input_paths = [args.benchmark_fasta, sequence_audit_path, args.interpro2go, *args.interproscan_xml,
                    *(Path(path) for _, path in args.label_gaf)]
+    if args.experimental_tsv:
+        input_paths.append(args.experimental_tsv)
     if args.model_links:
         input_paths.append(args.model_links)
     report = {
         "input_sha256": {str(path.resolve()): sha256_file(path) for path in input_paths},
         "source_independence_policy": "Positive traceable matches are flagged as shared_mapping; other relationships are unknown.",
+        "experimental_evidence_status": "not_assessed" if args.interpro_only else "curated_input_assessed",
+        "union_includes": [INTERPRO] if args.interpro_only else list(GROUPS),
         "scope": "Complete General positives are the coverage denominators. Only accepted references enter region validation.",
         "sequence_source": "Use the recovered sequence export and its accompanying shard provenance audit.",
         "branches": {},
@@ -309,6 +324,10 @@ def main(argv=None):
             "n_records_with_shared_model_mapping": sum(row["model_input_overlap"] == "shared_mapping" for row in branch_rows),
             "n_records_with_shared_general_label_mapping": sum(row["general_label_overlap"] == "shared_mapping" for row in branch_rows),
         }
+        if args.interpro_only:
+            summary = report["branches"][branch]
+            summary[EXPERIMENTAL] = dict.fromkeys(summary[EXPERIMENTAL])
+            summary["n_pairs_in_both_groups"] = None
     (out / "reference_coverage_by_evidence.json").write_text(json.dumps(report, indent=2) + "\n")
     coverage_columns = ("branch", "evidence_group", "n_general_positive_pairs", "n_proteins",
                         "n_positive_go_terms", "n_positive_pairs", "fraction_of_general_positive_pairs")

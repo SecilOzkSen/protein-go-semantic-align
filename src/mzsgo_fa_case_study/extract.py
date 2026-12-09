@@ -7,6 +7,7 @@ observe tensors entering/leaving SmoothMIL; they do not replace the scorer.
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import csv
 import hashlib
 import json
@@ -88,10 +89,13 @@ def canonical_texts(path, selected_gos):
 class LocalEvidenceCapture:
     """Observe exact intermediate tensors of a model without changing its output."""
 
-    def __init__(self, model, ordered_pids, cases, n_go):
+    def __init__(self, model, ordered_pids, cases, n_go, on_batch=None):
         self.model = model
         self.pids = list(ordered_pids)
-        self.cases = list(cases)
+        self.cases_by_protein = defaultdict(list)
+        for case in cases:
+            self.cases_by_protein[case["protein_id"]].append(case)
+        self.on_batch = on_batch
         self.n_go = n_go
         self.offset = 0
         self.context = None
@@ -127,8 +131,10 @@ class LocalEvidenceCapture:
         require(len(starts) == zw.shape[1], "Window geometry differs from the training scorer")
         m = mask.detach().bool().cpu().numpy()
         v = valid.detach().bool().cpu().numpy()
-        for case in ctx["cases"]:
-            row = ctx["ids"].index(case["protein_id"])
+        geometry_by_row = {}
+        for case, row in ctx["cases"]:
+            if row in geometry_by_row:
+                continue
             length = int(m[row].sum())
             require(bool(m[row, :length].all()) and not bool(m[row, length:].any()),
                     "Protein padding mask is not a contiguous sequence")
@@ -140,9 +146,13 @@ class LocalEvidenceCapture:
                 require(end > start, "Invalid nonempty protein window")
                 records.append({"index": j, "start": start + 1, "end": end,
                                 "valid_residue_count": int(m[row, start:end].sum())})
-            ctx["evidence"][case["case_id"]] = {
+            geometry_by_row[row] = {
                 "protein_length": length, "padded_batch_length": int(H.shape[1]),
-                "geometry": records, "raw": [None, None], "mil": [None, None],
+                "geometry": records,
+            }
+        for case, row in ctx["cases"]:
+            ctx["evidence"][case["case_id"]] = {
+                **geometry_by_row[row], "raw": [None, None], "mil": [None, None],
             }
         return zw, valid
 
@@ -155,21 +165,27 @@ class LocalEvidenceCapture:
         first_go = (call // 2) * self.model.go_chunk_size
         require(first_go < self.n_go and scores.shape[2] == min(
             self.model.go_chunk_size, self.n_go - first_go), "Unexpected GO chunk shape")
-        for case in ctx["cases"]:
-            column = case["go_column"]
-            if first_go <= column < first_go + scores.shape[2]:
-                row = ctx["ids"].index(case["protein_id"])
+        selected = ctx["chunks"].get(call // 2, ())
+        if selected:
+            rows = [row for _, row in selected]
+            columns = [case["go_column"] - first_go for case, _ in selected]
+            similarities = scores[rows, :, columns].detach().float().cpu().numpy()
+            reduced = output[rows, columns].detach().float().cpu().numpy()
+            for (case, _), raw, mil in zip(selected, similarities, reduced):
                 record = ctx["evidence"][case["case_id"]]
                 indices = [w["index"] for w in record["geometry"]]
-                record["raw"][segment] = scores[row, indices, column - first_go].detach().float().cpu().numpy()
-                record["mil"][segment] = float(output[row, column - first_go].detach().float().cpu())
+                record["raw"][segment] = raw[indices]
+                record["mil"][segment] = float(mil)
         ctx["mil_calls"] += 1
 
     def _score(self, H, mask, *args, **kwargs):
         ids = self.pids[self.offset:self.offset + H.shape[0]]
         require(len(ids) == H.shape[0], "Replay batch exceeds recorded protein IDs")
-        cases = [case for case in self.cases if case["protein_id"] in ids]
-        self.context = {"ids": ids, "cases": cases, "evidence": {},
+        cases = [(case, row) for row, pid in enumerate(ids) for case in self.cases_by_protein.get(pid, ())]
+        chunks = defaultdict(list)
+        for case, row in cases:
+            chunks[case["go_column"] // self.model.go_chunk_size].append((case, row))
+        self.context = {"cases": cases, "chunks": chunks, "evidence": {},
                         "mil_calls": 0, "encoded": False}
         output = self.original_score(H, mask, *args, **kwargs)
         ctx = self.context
@@ -178,8 +194,10 @@ class LocalEvidenceCapture:
         info = self.model.last_go_segment_info
         weights = info["segment_weights"].detach().float().cpu().numpy()
         present = info["segment_present"].detach().bool().cpu().numpy()
-        for case in cases:
-            row, column = ids.index(case["protein_id"]), case["go_column"]
+        values = output.detach().float().cpu().numpy()
+        batch_results = {}
+        for case, row in cases:
+            column = case["go_column"]
             record = ctx["evidence"][case["case_id"]]
             require(all(x is not None for x in record["raw"] + record["mil"]),
                     "A selected GO segment was not captured")
@@ -193,11 +211,11 @@ class LocalEvidenceCapture:
                 window = {k: v for k, v in geometry.items() if k != "index"}
                 window.update(similarities=raw[j].tolist(), mil_responsibility=responsibility[j].tolist())
                 windows.append(window)
-            final_score = float(output[row, column].detach().float().cpu())
+            final_score = float(values[row, column])
             reconstructed = float(np.dot(weights[column].astype(np.float64), record["mil"]))
             require(abs(reconstructed - final_score) <= 1e-6,
                     "Captured segment scores do not reconstruct the FA output")
-            self.results[case["case_id"]] = {
+            batch_results[case["case_id"]] = {
                 "protein_length": record["protein_length"],
                 "padded_batch_length": record["padded_batch_length"],
                 "segment_names": ["name", "definition"],
@@ -207,20 +225,30 @@ class LocalEvidenceCapture:
                 "score_replayed": final_score, "score_reconstructed": reconstructed,
                 "reconstruction_abs_difference": abs(reconstructed - final_score),
             }
+        if self.on_batch is None:
+            self.results.update(batch_results)
+        else:
+            self.on_batch(self.offset, values, batch_results)
         self.offset += H.shape[0]
         self.context = None
         return output
 
 
-def capture_replay(bundle, resources, ordered_pids, bank, go_ids, cases, device, scorer):
+def capture_replay(bundle, resources, ordered_pids, bank, go_ids, cases, device, scorer, *, on_batch=None):
     """Use the unmodified benchmark scorer and attach temporary observation hooks."""
     module = bundle["inference_module"]
     original_loader = module.load_aligner
-    observers = []
+    observers, captured_ids = [], set()
+
+    def emit(offset, scores, results):
+        require(not (captured_ids & results.keys()), "Duplicate replay evidence")
+        on_batch(offset, scores, results)
+        captured_ids.update(results)
 
     def loader(*args, **kwargs):
         model, meta = original_loader(*args, **kwargs)
-        observer = LocalEvidenceCapture(model, ordered_pids, cases, len(go_ids))
+        observer = LocalEvidenceCapture(model, ordered_pids, cases, len(go_ids),
+                                        on_batch=emit if on_batch is not None else None)
         observer.__enter__()
         observers.append(observer)
         return model, meta
@@ -232,7 +260,8 @@ def capture_replay(bundle, resources, ordered_pids, bank, go_ids, cases, device,
         require(len(observers) == 1 and observers[0].offset == len(ordered_pids),
                 "Incomplete original-batch replay")
         captured = observers[0].results
-        require(set(captured) == {c["case_id"] for c in cases}, "Not all requested cases were captured")
+        require((captured_ids if on_batch is not None else set(captured)) == {c["case_id"] for c in cases},
+                "Not all requested cases were captured")
         return values, captured
     finally:
         module.load_aligner = original_loader
