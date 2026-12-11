@@ -1,0 +1,110 @@
+# Shared MF reranking pilot. Edit only variant to select R0, RA or RB.
+# All ${...} values must be exported before loading; paths must point to the actual inputs.
+# The defaults marked "proposed" are pilot choices, not settings from the B3-FA run.
+variant: RA
+
+paths:
+  # Verified RunPod roots: /workspace/protein-go-semantic-align and /workspace/MZSGO_temporal.
+  repo_root: "${MF_REPO_ROOT}"
+  data_root: "${MF_DATA_ROOT}"
+  residue_store: "${MF_DATA_ROOT}/protein_embeddings/esm2_residue_overlap"
+  general_raw_dir: "${MF_DATA_ROOT}/analysis/mf_b3_fa_general_raw"
+  candidate_cache_dir: "${MF_PILOT_ROOT}/cache/candidates"
+
+split:
+  train_ids: "${MF_DATA_ROOT}/mzsgo_graphs_mf/train_homology30_v2.txt"
+  train_ids_sha256: "2bf9fb83763cd5cbca60062a2c5d0341e07a28c6b76ae7f04abc9620eb2540e3"
+  validation_ids: "${MF_DATA_ROOT}/mzsgo_graphs_mf/valid_homology30_v2.txt"
+  validation_ids_sha256: "885405ae03b0df72b025901f9e898c53b7eb65f557e8e9f86726e37ec1d513b4"
+  train_validation_labels: "${MF_DATA_ROOT}/processed/mf/pid_to_go_train_mf.json"
+
+checkpoint:
+  path: "${MF_DATA_ROOT}/outputs/mf/b3_local_smoothmil_learned_frequency_infonce_parent_off/best_primary.pt"
+  sha256: "da260b3e2f7bdffb4d594e94430c6b8f6be4a15e9db3f66c824b4a0768692c15"
+  run_manifest: "${MF_DATA_ROOT}/outputs/mf/b3_local_smoothmil_learned_frequency_infonce_parent_off/run_manifest.json"
+  run_manifest_sha256: "${MF_RUN_MANIFEST_SHA256}"
+  # Historical MF config from 4d48032, verified against the training manifest.
+  config_source: "${MF_DATA_ROOT}/analysis/reference_inputs/b3_fa_mf/config.py"
+
+retrieval:
+  train_bank: "${MF_DATA_ROOT}/go_cache/mf/frozen_segment_parent_bank.pt"
+  train_bank_sha256: "a9f61112a817aeef95d5ba00c353c24e35f4c9ff2d33d7993ca52a85a5489f6a"
+  general_bank: "${MF_DATA_ROOT}/go_cache/mf/frozen_segment_parent_bank_general_test.pt"
+  general_bank_sha256: "9025a7184b6fa75ecce39e2d594536c0433de09260de1e68feae89595cf6fa55"
+  active_go_count: 6816
+  general_go_count: 7007
+  active_go_ids_sha256: "3006e0c97876ea5c0832e3f483f68606d56db1de332c5a2de9f0f200b3207778"
+  general_go_ids_sha256: "5de7392fd179ac7eff59be162141501f3fc49f746eb019624cb6ba039dce336a"
+  general_raw_manifest_sha256: "f6a8452c3ecb96235d710c0aa9d199f607dad61097d2d099fe52b208e0c55040"
+  # Supply the audited ESM residue-store inventory fingerprint.
+  residue_store_sha256: "${MF_RESIDUE_STORE_SHA256}"
+  windows_per_candidate: 1
+
+sweep:
+  ks: [100, 200]
+  # Proposed paired seeds. The first entry is the screening seed.
+  seeds: [42, 43, 44]
+
+decision:
+  minimum_validation_recall: 0.90
+  minimum_oracle_fmax_gap: 0.005
+  practical_fmax_difference: 0.005
+
+# Proposed common learned head, loss and optimizer settings.
+model:
+  hidden_dim: 128
+  dropout: 0.1
+
+tokens:
+  cache_dir: "${MF_PILOT_ROOT}/cache/go_tokens"
+  # Require an audited text artifact covering the selected GO universes.
+  go_text: "${MF_TOKEN_TEXT_PATH}"
+  go_text_sha256: "${MF_TOKEN_TEXT_SHA256}"
+  encoder_id: microsoft/BiomedNLP-BiomedBERT-base-uncased-abstract-fulltext
+  encoder_revision: "${MF_ENCODER_REVISION}"
+  tokenizer_revision: "${MF_TOKENIZER_REVISION}"
+  segment_max_length: 64
+
+bce:
+  positive_weight: null
+
+optimizer:
+  name: adamw
+  learning_rate: 0.001
+  weight_decay: 0.01
+  epochs: 20
+  patience: 5
+  batch_size: 8
+
+runtime:
+  device: "cuda:0"
+  # Frozen General RAW settings from the MF run.
+  scorer_batch_size: 64
+  scorer_autocast: bfloat16
+  scorer_torch_version: "2.6.0+cu124"
+  # Proposed reranker settings. The frozen scorer retains its checkpoint chunking.
+  candidate_chunk_size: 16
+  training_autocast: bfloat16
+
+checks:
+  replay_pairs: 2
+  raw_atol: 0.00001
+
+bootstrap:
+  # Paired protein bootstrap as in the General localization report.
+  seed: 42
+  repeats: 5000
+  confidence: 0.95
+
+log:
+  mode: offline
+  every_steps: 25
+
+# Derived directories are directory/run_id/variant/seed_<seed>.
+output:
+  directory: "${MF_PILOT_ROOT}/runs"
+  run_id: mf_rerank_v1
+
+# Set to {checkpoint: PATH, variant: RA, seed: 42, run_id: mf_rerank_v1}
+# only to continue that exact learned run. Null starts new runs.
+resume: null
