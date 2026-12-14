@@ -38,36 +38,55 @@ def parse_annotation_json(path):
     return terms
 
 
-def mzsgo_metrics(y, scores):
-    """Exact evaluation algorithm in MZSGO utils/util.py evaluate_annotations.
-
-    Drop proteins with no positive annotations in the selected GO columns;
-    threshold grid 0..1 step .01; protein-averaged precision over proteins
-    with >=1 prediction, recall over all retained proteins; trapezoidal AUPR
-    after sorting PR points by recall.
-    """
-    keep = np.asarray(y.sum(axis=1) > 0).reshape(-1)
-    y, scores = y[keep], scores[keep]
-    if not len(y):
-        return None
-    y = y.astype(bool)
-    counts = y.sum(axis=1)
-    precisions, recalls, fs = [], [], []
-    for t in np.linspace(0, 1, 101):
+def mzsgo_threshold_counts(y, scores, thresholds, candidate_mask=None):
+    """Return per-protein counts, retaining the original positive denominators."""
+    y = y.astype(bool, copy=False)
+    tp = np.empty((len(y), len(thresholds)), dtype=np.int64)
+    predictions = np.empty_like(tp)
+    for index, t in enumerate(thresholds):
         pred = scores >= t
-        tp = (y & pred).sum(axis=1)
-        pred_count = pred.sum(axis=1)
+        if candidate_mask is not None:
+            pred &= candidate_mask
+        tp[:, index] = (y & pred).sum(axis=1)
+        predictions[:, index] = pred.sum(axis=1)
+    return tp, predictions, y.sum(axis=1)
+
+
+def mzsgo_curve_from_counts(tp, predictions, positives, eligible):
+    """Aggregate the reference precision, recall and F from protein counts."""
+    positives = positives[eligible]
+    precisions, recalls, fs = [], [], []
+    for true_count, pred_count in zip(tp[eligible].T, predictions[eligible].T):
         has_pred = pred_count > 0
-        precision = float((tp[has_pred] / pred_count[has_pred]).mean()) if has_pred.any() else 0.
-        recall = float((tp / counts).mean())
+        precision = float((true_count[has_pred] / pred_count[has_pred]).mean()) if has_pred.any() else 0.
+        recall = float((true_count / positives).mean()) if len(positives) else 0.
         f = 2 * precision * recall / (precision + recall) if precision + recall else 0.
-        precisions.append(precision); recalls.append(recall); fs.append(f)
+        precisions.append(precision)
+        recalls.append(recall)
+        fs.append(f)
+    return tuple(np.asarray(values) for values in (precisions, recalls, fs))
+
+
+def mzsgo_curve_summary(thresholds, precisions, recalls, fs):
+    """Use the reference first maximum and recall-sorted trapezoidal AUPR."""
     best = int(np.argmax(fs))
     order = np.argsort(recalls)
+    trapezoid = getattr(np, "trapezoid", None) or np.trapz
     return dict(Fmax=float(fs[best]), precision=float(precisions[best]),
-                recall=float(recalls[best]), AUPR=float(np.trapz(np.asarray(precisions)[order], np.asarray(recalls)[order])),
-                threshold=float(np.linspace(0, 1, 101)[best]), proteins_with_positive=int(len(y)),
-                positive_pairs=int(y.sum()))
+                recall=float(recalls[best]), AUPR=float(trapezoid(precisions[order], recalls[order])),
+                threshold=float(thresholds[best]))
+
+
+def mzsgo_metrics(y, scores):
+    """Evaluate on the original MZSGO 101-point grid."""
+    thresholds = np.linspace(0, 1, 101)
+    tp, predictions, positives = mzsgo_threshold_counts(y, scores, thresholds)
+    keep = positives > 0
+    if not keep.any():
+        return None
+    curve = mzsgo_curve_from_counts(tp, predictions, positives, keep)
+    return {**mzsgo_curve_summary(thresholds, *curve),
+            "proteins_with_positive": int(keep.sum()), "positive_pairs": int(positives[keep].sum())}
 
 
 def main():
