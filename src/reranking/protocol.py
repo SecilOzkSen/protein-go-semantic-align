@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+from itertools import combinations
 import json
 from pathlib import Path
 from types import MappingProxyType
@@ -54,14 +55,17 @@ def _order_digest(ids: tuple[int, ...] | tuple[str, ...]) -> str:
     return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
 
 
-def _disjoint(train: tuple[str, ...], validation: tuple[str, ...], general: tuple[str, ...]) -> dict[str, int]:
-    splits = {"train": train, "validation": validation, "general": general}
+def _disjoint(train: tuple[str, ...], validation: tuple[str, ...],
+              general: tuple[str, ...] | None) -> dict[str, int]:
+    splits = {"train": train, "validation": validation}
+    if general is not None:
+        splits["general"] = general
     for name, ids in splits.items():
         _require(bool(ids) and len(ids) == len(set(ids))
                  and all(isinstance(pid, str) and pid and pid == pid.strip() for pid in ids),
                  f"Invalid, empty or duplicate protein IDs in {name}")
     counts = {}
-    for left, right in (("train", "validation"), ("train", "general"), ("validation", "general")):
+    for left, right in combinations(splits, 2):
         common = set(splits[left]).intersection(splits[right])
         counts[f"{left}_and_{right}"] = len(common)
         _require(not common, f"Protein overlap {left}/{right}: {len(common)}, examples={sorted(common)[:10]}")
@@ -96,9 +100,10 @@ def _development_references(labels, train, validation, active, go_int):
     return raw, effective, duplicates
 
 
-def build_protocol(cfg: Config, split: SplitName) -> Protocol:
-    """Audit one split. Development opens General identity sidecars only."""
+def build_protocol(cfg: Config, split: SplitName, *, audit_general: bool = True) -> Protocol:
+    """Audit a split, optionally omitting General sidecars for budget selection."""
     _require(split in ("train", "validation", "general"), f"Unsupported protocol split: {split}")
+    _require(audit_general or split == "validation", "Only validation may omit the General identity audit")
 
     import torch
     from src.ablations.b3_frequency_infonce.data import go_int, read_go_ids, read_protein_ids
@@ -135,28 +140,30 @@ def build_protocol(cfg: Config, split: SplitName) -> Protocol:
              "Train or validation protein count differs from the run manifest")
 
     raw_dir = cfg.paths.general_raw_dir
-    archive = _read_json(verify("general_raw_manifest", raw_dir / "evaluation_manifest.json",
-                                cfg.retrieval.general_raw_manifest_sha256))
-    _require(archive["format"] == "mzsgo_fa_general_eval_v1" and archive["branch"] == "MF"
-             and archive["checkpoint_sha256"] == cfg.checkpoint.sha256,
-             "General archive is not bound to the configured checkpoint")
-    files = archive["files"]
-    metrics = _read_json(verify("general_metrics", raw_dir / "metrics.json", files["metrics.json"]))
-    _require(metrics["branch"] == "MF" and metrics["mode"] == "general" and metrics["model"] == "B3-FA"
-             and metrics["checkpoint_sha256"] == cfg.checkpoint.sha256
-             and metrics["bank_sha256"] == cfg.retrieval.general_bank_sha256,
-             "General metrics disagree with the configured checkpoint or bank")
-    general = tuple(_read_json(verify("general_protein_ids", raw_dir / "protein_ids.json", files["protein_ids.json"])))
-    _require(len(general) == archive["n_proteins"] == metrics["n_proteins"], "General protein count mismatch")
+    general, general_go = None, ()
+    if audit_general:
+        archive = _read_json(verify("general_raw_manifest", raw_dir / "evaluation_manifest.json",
+                                    cfg.retrieval.general_raw_manifest_sha256))
+        _require(archive["format"] == "mzsgo_fa_general_eval_v1" and archive["branch"] == "MF"
+                 and archive["checkpoint_sha256"] == cfg.checkpoint.sha256,
+                 "General archive is not bound to the configured checkpoint")
+        files = archive["files"]
+        metrics = _read_json(verify("general_metrics", raw_dir / "metrics.json", files["metrics.json"]))
+        _require(metrics["branch"] == "MF" and metrics["mode"] == "general" and metrics["model"] == "B3-FA"
+                 and metrics["checkpoint_sha256"] == cfg.checkpoint.sha256
+                 and metrics["bank_sha256"] == cfg.retrieval.general_bank_sha256,
+                 "General metrics disagree with the configured checkpoint or bank")
+        general = tuple(_read_json(verify("general_protein_ids", raw_dir / "protein_ids.json", files["protein_ids.json"])))
+        _require(len(general) == archive["n_proteins"] == metrics["n_proteins"], "General protein count mismatch")
+        general_go = tuple(map(go_int, _read_json(verify("general_go_ids", raw_dir / "go_ids.json", files["go_ids.json"]))))
+        _verify_order(general_go, cfg.retrieval.general_go_count, cfg.retrieval.general_go_ids_sha256, "General")
+        _require(len(general_go) == archive["n_candidates"] == metrics["n_candidates"],
+                 "General candidate count differs from the archive")
     intersections = _disjoint(train, validation, general)
-    general_go = tuple(map(go_int, _read_json(verify("general_go_ids", raw_dir / "go_ids.json", files["go_ids.json"]))))
-    _verify_order(general_go, cfg.retrieval.general_go_count, cfg.retrieval.general_go_ids_sha256, "General")
-    _require(len(general_go) == archive["n_candidates"] == metrics["n_candidates"],
-             "General candidate count differs from the archive")
 
     canonical = relocated("go_text_path")
     verify("canonical_text", canonical, recorded["canonical_text"])
-    if cfg.tokens:
+    if audit_general and cfg.tokens:
         verify("pilot_token_text", cfg.tokens.go_text, cfg.tokens.go_text_sha256)
     candidates = set(read_go_ids(verify("candidate_ids", relocated("branch_go_ids_path"), recorded["candidate_ids"])))
     temporal = set(read_go_ids(verify("temporal_ids", relocated("temporal_go_ids_path"), recorded["temporal_ids"])))

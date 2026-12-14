@@ -21,6 +21,8 @@ from src.reranking.protocol import Protocol, SplitName, _digest, _order_digest, 
 
 
 _FORMAT = "mf-natural-topk-window-shards-v1"
+BUDGET_LOCK_FORMAT = "mf-validation-k-lock-v2"
+_LOCK_FIELDS = {"format", "split", "candidate_cache_id", "validation_complete_sha256", "k"}
 _PAYLOADS = ("candidates.npz", "raw_scores.npy", "targets.json")
 _CANDIDATE_FIELDS = ("go_ids", "ranks", "raw_scores", "starts", "ends", "valid_lengths", "weights", "padded_ends")
 
@@ -82,15 +84,25 @@ def _locked_k(cfg: Config, split: SplitName, lock_path: Path | None) -> tuple[in
         return max(cfg.sweep.ks), None
     _require(lock_path is not None, "General requires a validation K lock before opening test inputs")
     lock = _read_json(lock_path)
-    _require(set(lock) == {"format", "split", "candidate_cache_id", "validation_complete_sha256", "k"}
-             and lock["format"] == "mf-validation-k-lock-v1" and lock["split"] == "validation"
+    version = lock.get("format")
+    if version == BUDGET_LOCK_FORMAT:
+        _require(lock.get("status") == "selected", "Validation stopped without locking a K")
+        _require(lock.get("validation_split_sha256") == cfg.split.validation_ids_sha256
+                 and lock.get("decision") == _budget_rule(cfg),
+                 "Validation budget lock refers to another split or decision rule")
+    _require(_LOCK_FIELDS <= set(lock) and lock["split"] == "validation"
+             and (version == BUDGET_LOCK_FORMAT or (version == "mf-validation-k-lock-v1" and set(lock) == _LOCK_FIELDS))
              and lock["candidate_cache_id"] == _cache_id(cfg)
              and type(lock["k"]) is int and lock["k"] in cfg.sweep.ks, "Invalid validation K lock")
     validation_dir = _cache_path(cfg, "validation")
     complete = validation_dir / "complete.json"
     _require(_digest(complete) == lock["validation_complete_sha256"],
              "K lock does not refer to the completed validation cache")
-    validation_manifest = _read_json(validation_dir / "manifest.json")
+    validation_path = validation_dir / "manifest.json"
+    if version == BUDGET_LOCK_FORMAT:
+        _require(lock.get("validation_manifest_sha256") == _digest(validation_path),
+                 "Validation cache manifest differs from the K lock")
+    validation_manifest = _read_json(validation_path)
     _require(validation_manifest["split"] == "validation"
              and validation_manifest["candidate_cache_id"] == _cache_id(cfg)
              and validation_manifest["k"] == max(cfg.sweep.ks)
@@ -99,6 +111,14 @@ def _locked_k(cfg: Config, split: SplitName, lock_path: Path | None) -> tuple[in
              "Invalid or stale validation cache for K lock")
     _complete_parts(validation_dir, validation_manifest)
     return lock["k"], _digest(lock_path)
+
+
+def _budget_rule(cfg: Config) -> dict:
+    return {
+        "ks": list(cfg.sweep.ks),
+        "minimum_validation_recall": cfg.decision.minimum_validation_recall,
+        "minimum_oracle_fmax_gap": cfg.decision.minimum_oracle_fmax_gap,
+    }
 
 
 def _batch_plan(protocol: Protocol, saved: dict) -> tuple[list[tuple[str, ...]], dict]:
@@ -356,7 +376,7 @@ def export_candidates(
 
 def load_candidates(
     cfg: Config, split: SplitName, *, k: int | None = None, k_lock: Path | None = None,
-    include_targets: bool = False,
+    include_targets: bool = False, audit_general: bool = True,
 ) -> Iterator[CandidateShard]:
     """Read only a completed cache; smaller development budgets are exact prefixes."""
     stored_k, lock_sha = _locked_k(cfg, split, k_lock)
@@ -365,7 +385,7 @@ def load_candidates(
              and (split != "general" or requested == stored_k), "Requested K violates the shared or locked budget")
     directory = _cache_path(cfg, split)
     manifest = _read_json(directory / "manifest.json")
-    protocol = build_protocol(cfg, split)
+    protocol = build_protocol(cfg, split, audit_general=audit_general)
     saved = _read_json(cfg.checkpoint.run_manifest)["config"]
     plan, batching = _batch_plan(protocol, saved)
     _require(manifest["identity"] == _identity(cfg, protocol, saved, batching, len(plan), stored_k, lock_sha),
