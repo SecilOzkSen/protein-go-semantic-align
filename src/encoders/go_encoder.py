@@ -84,6 +84,8 @@ class BioMedBERTEncoder(nn.Module):
             attn_hidden: int = 0,
             attn_dropout: float = 0.0,
             gradient_checkpointing: bool = False,
+            *,
+            tokenizer_name: Optional[str] = None,
     ):
         super().__init__()
 
@@ -106,7 +108,7 @@ class BioMedBERTEncoder(nn.Module):
             trust_remote_code=False,
             use_safetensors=False,
         )
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_name or model_name)
 
         if gradient_checkpointing:
             self.model.gradient_checkpointing_enable()
