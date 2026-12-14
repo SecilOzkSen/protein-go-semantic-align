@@ -83,6 +83,11 @@ def _locked_k(cfg: Config, split: SplitName, lock_path: Path | None) -> tuple[in
         _require(lock_path is None, "A validation K lock is only used for General")
         return max(cfg.sweep.ks), None
     _require(lock_path is not None, "General requires a validation K lock before opening test inputs")
+    return load_budget_lock(cfg, lock_path)
+
+
+def load_budget_lock(cfg: Config, lock_path: Path) -> tuple[int, str]:
+    """Verify the common budget against the completed validation cache."""
     lock = _read_json(lock_path)
     version = lock.get("format")
     if version == BUDGET_LOCK_FORMAT:
