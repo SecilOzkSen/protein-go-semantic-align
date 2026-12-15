@@ -97,7 +97,7 @@ bootstrap:
   confidence: 0.95
 
 log:
-  mode: offline
+  mode: online
   every_steps: 25
 
 # Derived directories are directory/run_id/variant/seed_<seed>.

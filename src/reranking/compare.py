@@ -417,15 +417,10 @@ def _markdown(report: dict) -> str:
     ])
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True, type=Path)
-    parser.add_argument("--split", choices=("validation", "general"), default="validation")
-    args = parser.parse_args()
-    cfg = load_config(args.config)
-    report = compare_runs(cfg, args.split)
+def save_comparison(cfg: Config, report: dict) -> int:
+    """Publish the comparison used by the standalone and experiment CLIs."""
     root = cfg.output.directory / cfg.output.run_id
-    base = f"comparison.{args.split}"
+    base = f"comparison.{report['split']}"
     with _exclusive(root), tempfile.TemporaryDirectory(prefix=".stage-", dir=root) as tmp:
         json_path, md_path = (Path(tmp) / f"{base}.{extension}" for extension in ("json", "md"))
         _write_json(json_path, report)
@@ -436,6 +431,15 @@ def main() -> int:
             print(f"[SAVED] {target}")
     print(f"[MF17 {report['status'].upper()}] {report['decision']['comment']}")
     return 0 if report["status"] == "complete" else 2
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--split", choices=("validation", "general"), default="validation")
+    args = parser.parse_args()
+    cfg = load_config(args.config)
+    return save_comparison(cfg, compare_runs(cfg, args.split))
 
 
 if __name__ == "__main__":

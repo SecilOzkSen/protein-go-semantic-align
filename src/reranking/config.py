@@ -340,8 +340,9 @@ def resolve_variant(cfg: Config, variant: Variant) -> ResolvedVariant:
 
 def load_config(
     path: Union[str, Path], *, variant: Variant | None = None, skip_r0_tokens: bool = False,
+    ignore_resume: bool = False,
 ) -> Config:
-    """Read and validate one YAML after applying an optional variant override."""
+    """Read one YAML, allowing non-training stages to omit the resume target."""
     path = Path(path).expanduser().resolve()
     with path.open(encoding="utf-8") as handle:
         try:
@@ -353,6 +354,8 @@ def load_config(
             raw["variant"] = variant
         if skip_r0_tokens and raw.get("variant") == "R0":
             raw["tokens"] = None
+        if ignore_resume:
+            raw["resume"] = None
     cfg = _decode(raw, Config, "config", path.parent)
     resolve_variant(cfg, cfg.variant)
     return cfg
