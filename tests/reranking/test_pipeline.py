@@ -1,0 +1,301 @@
+"""Exercise the real MF CLI with explicitly synthetic, offline CPU inputs."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import torch
+import yaml
+
+from src.reranking import candidates, go_tokens, protocol
+from src.reranking.config import load_config
+
+
+REPO = Path(__file__).resolve().parents[2]
+SEED = 42
+GO_IDS = tuple(range(1, 11))
+TRAIN = ("synthetic-train-1", "synthetic-train-2", "synthetic-train-3", "synthetic-train-4")
+VALIDATION = ("synthetic-validation-1", "synthetic-validation-2")
+RUN_ID = "mf21-synthetic"
+
+
+def _write_sources(root):
+    """Create the metadata that the existing protocol authenticates."""
+    paths = {name: root / name for name in ("train_ids", "val_ids", "canonical_text", "candidate_ids",
+                                            "temporal_ids", "annotations", "frozen_bank", "general_bank", "checkpoint")}
+    paths["train_ids"].write_text("\n".join(TRAIN) + "\n", encoding="utf-8")
+    paths["val_ids"].write_text("\n".join(VALIDATION) + "\n", encoding="utf-8")
+    paths["canonical_text"].write_text('{"fixture":"synthetic MF21 GO text"}\n', encoding="utf-8")
+    refs = dict(zip(TRAIN, ([2, 10], [4], [10], [2, 4]))) | dict.fromkeys(VALIDATION, [2, 4])
+    candidates._write_json(paths["annotations"], refs)
+    candidates._write_json(paths["candidate_ids"], (*GO_IDS, 11))
+    candidates._write_json(paths["temporal_ids"], [11])
+    bank = {"format": "mzsgo_frozen_segment_parent_v1", "go_ids": [*GO_IDS, 11], "fixture": "synthetic MF21"}
+    torch.save(bank, paths["frozen_bank"])
+    torch.save({**bank, "metadata": {"base_bank_sha256": protocol._digest(paths["frozen_bank"])}}, paths["general_bank"])
+    paths["checkpoint"].write_bytes(b"synthetic frozen checkpoint identity; no extractor weights")
+    hashes = {name: protocol._digest(path) for name, path in paths.items()}
+    source = REPO / "src/ablations/b3_frequency_infonce"
+    saved = {
+        "ablation_id": "B3-FA", "branch": "MF", "root": str(root), "encoder_name": "fixture/mf21-encoder",
+        "go_text_path": str(paths["canonical_text"]), "branch_go_ids_path": str(paths["candidate_ids"]),
+        "temporal_go_ids_path": str(paths["temporal_ids"]), "go_segment_max_len": 3, "go_text_store_max_len": 3,
+        "window_length": 4, "window_stride": 2, "mil_tau": .1, "go_chunk_size": 2, "max_len": 16, "overlap": 4,
+        "fp16": False, "seed": SEED, "batch_size": 2, "eval_batch_size": 2,
+    }
+    run = {
+        "fixture": "synthetic MF21", "config": saved, "architecture": {"d_h": 4, "d_g": 4, "window_length": 4},
+        "data": {"branch": "MF", "input_sha256": hashes, "n_train_proteins": len(TRAIN),
+                 "n_val_proteins": len(VALIDATION), "n_active_go": len(GO_IDS),
+                 "active_go_ids_sha256": protocol._order_digest(GO_IDS),
+                 "validation_label_policy": "legacy_exclude_train_unobserved_positives",
+                 "n_val_source_positive_pairs": 4, "n_val_evaluated_positive_pairs": 4, "n_train_positive_pairs": 6},
+        "source_sha256": {name: protocol._digest(source / name) for name in
+                          ("aligner.py", "config.py", "inference.py", "checkpoints.py", "data.py")},
+    }
+    candidates._write_json(root / "run_manifest.json", run)
+
+    # Development checks General identities and disjointness. Intentionally supply no General labels or RAW matrix.
+    raw = root / "general_sidecars"
+    raw.mkdir()
+    candidates._write_json(raw / "protein_ids.json", ["synthetic-general-1"])
+    candidates._write_json(raw / "go_ids.json", GO_IDS)
+    candidates._write_json(raw / "metrics.json", {
+        "branch": "MF", "mode": "general", "model": "B3-FA", "n_proteins": 1, "n_candidates": len(GO_IDS),
+        "checkpoint_sha256": hashes["checkpoint"], "bank_sha256": hashes["general_bank"],
+    })
+    candidates._write_json(raw / "evaluation_manifest.json", {
+        "format": "mzsgo_fa_general_eval_v1", "branch": "MF", "n_proteins": 1, "n_candidates": len(GO_IDS),
+        "checkpoint_sha256": hashes["checkpoint"], "files": {path.name: protocol._digest(path) for path in raw.iterdir()},
+    })
+    return paths, hashes, run
+
+
+def _write_residues(root):
+    root.mkdir()
+    residues = np.random.default_rng(SEED).normal(size=(5 * len(TRAIN + VALIDATION), 4)).astype(np.float32)
+    indices = root / "res_esm2_00000.index.tsv"
+    meta = root / "res_esm2_00000.meta.json"
+    data = root / "res_esm2_00000.data.npy"
+    indices.write_text("".join(f"{pid}\t{row * 5}\t{(row + 1) * 5}\n" for row, pid in enumerate(TRAIN + VALIDATION)),
+                       encoding="utf-8")
+    candidates._write_json(meta, {"used_rows": len(residues)})
+    np.save(data, residues, allow_pickle=False)
+    return protocol._digest(data), _inventory_digest((indices, meta, data))
+
+
+def _inventory_digest(paths):
+    inventory = [(path.name, protocol._digest(path)) for path in paths]
+    return hashlib.sha256(json.dumps(inventory, separators=(",", ":")).encode()).hexdigest()
+
+
+def _write_yaml(root, paths, hashes, residue_digest):
+    config = yaml.safe_load((REPO / "configs/reranking/mf_rerank.yaml").read_text())
+    config["paths"] = {"repo_root": str(REPO), "data_root": str(root), "residue_store": str(root / "residues"),
+                       "general_raw_dir": str(root / "general_sidecars"), "candidate_cache_dir": str(root / "candidates")}
+    config["split"] = {"train_ids": str(paths["train_ids"]), "train_ids_sha256": hashes["train_ids"],
+                       "validation_ids": str(paths["val_ids"]), "validation_ids_sha256": hashes["val_ids"],
+                       "train_validation_labels": str(paths["annotations"])}
+    manifest = root / "run_manifest.json"
+    config["checkpoint"] = {"path": str(paths["checkpoint"]), "sha256": hashes["checkpoint"],
+                            "run_manifest": str(manifest), "run_manifest_sha256": protocol._digest(manifest)}
+    config["retrieval"].update(
+        train_bank=str(paths["frozen_bank"]), train_bank_sha256=hashes["frozen_bank"],
+        general_bank=str(paths["general_bank"]), general_bank_sha256=hashes["general_bank"],
+        active_go_count=len(GO_IDS), general_go_count=len(GO_IDS), active_go_ids_sha256=protocol._order_digest(GO_IDS),
+        general_go_ids_sha256=protocol._order_digest(GO_IDS), residue_store_sha256=residue_digest,
+        general_raw_manifest_sha256=protocol._digest(root / "general_sidecars/evaluation_manifest.json"),
+    )
+    # Rank 2 and rank 4 are positive on validation. Recall is 1/2 at K=2 and 1 at K=4.
+    # At K=4, oracle F is 1 and RAW Fmax is 2/3. Use the original decision rules.
+    config["sweep"] = {"ks": [2, 4], "seeds": [SEED]}
+    config["tokens"].update(cache_dir="${MF21_TOKEN_ROOT}", go_text=str(paths["canonical_text"]),
+                            go_text_sha256=hashes["canonical_text"], encoder_id="fixture/mf21-encoder",
+                            encoder_revision="a" * 40, tokenizer_revision="a" * 40, segment_max_length=3)
+    config["model"] = {"hidden_dim": 4, "dropout": 0.0}
+    config["optimizer"].update(epochs=1, patience=1, batch_size=2)
+    config["runtime"].update(device="cpu", scorer_batch_size=2, scorer_autocast="disabled",
+                             scorer_torch_version=str(torch.__version__), candidate_chunk_size=3, training_autocast="disabled")
+    config["bootstrap"].update(repeats=8)
+    config["log"] = {"mode": "disabled", "every_steps": 1}
+    config["output"] = {"directory": "${MF21_OUTPUT_ROOT}", "run_id": RUN_ID}
+    yaml_path = root / "mf21.yaml"
+    yaml_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    return yaml_path
+
+
+def _write_candidate_cache(cfg, saved, split):
+    view = protocol.build_protocol(cfg, split)
+    plan, batching = candidates._batch_plan(view, saved)
+    directory = candidates._cache_path(cfg, split)
+    directory.mkdir(parents=True)
+    k = max(cfg.sweep.ks)
+    identity = candidates._identity(cfg, view, saved, batching, len(plan), k, None)
+    _, stamps = candidates._store_inventory(cfg)
+    manifest = directory / "manifest.json"
+    marker = directory / "preflight.json"
+    candidates._write_json(manifest, {"identity": identity, "residue_store_stamp": stamps, "split": split,
+                                     "candidate_cache_id": candidates._cache_id(cfg), "k": k, "n_shards": len(plan)})
+    candidates._write_json(marker, {"passed": True, "fixture": "synthetic marker; real RAW replay not executed"})
+    parts = {}
+    for index, pids in enumerate(plan):
+        path = directory / f"part-{index:06d}"
+        raw = np.tile(np.linspace(.9, -.9, len(GO_IDS), dtype=np.float32), (len(pids), 1))
+        shape = (len(pids), k)
+        arrays = {"go_ids": np.tile(GO_IDS[:k], (len(pids), 1)), "raw_scores": raw[:, :k],
+                  "ranks": np.tile(np.arange(1, k + 1), (len(pids), 1)), "starts": np.zeros(shape, dtype=np.int64),
+                  "ends": np.full(shape, 4), "padded_ends": np.full(shape, 4), "valid_lengths": np.full(shape, 4),
+                  "weights": np.full(shape, .5)}
+        candidates._publish_part(path, view, pids, raw, arrays, padded_length=5)
+        parts[path.name] = protocol._digest(path / "shard.json")
+    candidates._write_json(directory / "complete.json", {"manifest_sha256": protocol._digest(manifest),
+                          "preflight_sha256": protocol._digest(marker), "parts": parts})
+    return directory
+
+
+def _write_token_bank(cfg, run, hub):
+    snapshot = hub / "models--fixture--mf21-encoder" / "snapshots" / cfg.tokens.encoder_revision
+    snapshot.mkdir(parents=True)
+    # Identity-only stand-ins. Encoding with an accidental cache miss must fail.
+    for filename in ("config.json", "pytorch_model.bin", "vocab.txt"):
+        (snapshot / filename).write_text(f"Synthetic MF21 identity for {filename}\n", encoding="utf-8")
+    validation = protocol.build_protocol(cfg, "validation")
+    identity = go_tokens._source_identity(cfg, validation, run, GO_IDS, snapshot, snapshot)
+    key = hashlib.sha256(candidates._json_bytes(identity)).hexdigest()
+    directory = cfg.tokens.cache_dir / key
+    directory.mkdir(parents=True)
+    shape = (len(GO_IDS), 2, 3)
+    embeddings = directory / "embeddings.npy"
+    tokens = directory / "tokens.npz"
+    values = np.random.default_rng(SEED + 1).normal(size=(*shape, 4)).astype(np.float32)
+    np.save(embeddings, values, allow_pickle=False)
+    np.savez(tokens, input_ids=np.ones(shape, dtype=np.int64), attention_mask=np.ones(shape, dtype=bool),
+             special_tokens_mask=np.zeros(shape, dtype=bool), segment_present=np.ones(shape[:2], dtype=bool))
+    manifest = {"fixture": "synthetic MF21", "identity": identity, "go_ids": GO_IDS,
+                "go_id_to_row": {str(go): row for row, go in enumerate(GO_IDS)},
+                "audit": {"shape": list(values.shape), "snapshot_contextual_state_exact": True,
+                          "checkpoint_encoder_state_exact": True},
+                "files": {file.name: protocol._digest(file) for file in (embeddings, tokens)}}
+    candidates._write_json(directory / "manifest.json", manifest)
+    return directory
+
+
+class PipelineTests(unittest.TestCase):
+    def _cli(self, config, variant, env):
+        command = [sys.executable, "-B", "-m", "src.reranking.main", "--config", str(config),
+                   "--stage", "validation", "--variant", variant]
+        # An absolute module search path lets macOS use posix_spawn after the parent imports torch.
+        run = subprocess.run(command, env=env, capture_output=True, text=True, timeout=90, close_fds=False)
+        self.assertEqual(run.returncode, 0, f"{command!r}\n{run.stdout}\n{run.stderr}")
+        return run.stdout
+
+    def test_r0_shared_validation_and_isolated_rb(self):
+        with TemporaryDirectory(prefix="mf21-synthetic-") as temporary:
+            root = Path(temporary).resolve()
+            paths, hashes, run = _write_sources(root)
+            residue_sha, inventory_sha = _write_residues(root / "residues")
+            yaml_path = _write_yaml(root, paths, hashes, inventory_sha)
+            output = root / "shared_runs"
+            token_root = root / "go_tokens"
+            hub = root / "hf" / "hub"
+            env = {**os.environ, "MF21_TOKEN_ROOT": str(token_root), "MF21_OUTPUT_ROOT": str(output),
+                   "PYTHONPATH": os.pathsep.join([str(REPO), str(REPO / "src"), os.environ.get("PYTHONPATH", "")]),
+                   "HF_HOME": str(hub.parent), "HF_HUB_CACHE": str(hub), "HF_HUB_OFFLINE": "1",
+                   "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+            with patch.dict(os.environ, env):
+                cfg = load_config(yaml_path)
+                shards = [_write_candidate_cache(cfg, run["config"], split) for split in ("train", "validation")]
+
+            # R0 uses the same YAML with its token-path variable deliberately unset and no token cache on disk.
+            r0_env = {key: value for key, value in env.items() if key != "MF21_TOKEN_ROOT"}
+            r0_log = self._cli(yaml_path, "R0", r0_env)
+            experiment = output / RUN_ID
+            r0 = experiment / "R0" / f"seed_{SEED}"
+            self.assertIn("[MF18 EVALUATE] R0/42 validation", r0_log)
+            self.assertNotIn("[MF18 TRAIN]", r0_log)
+            self.assertFalse(token_root.exists())
+            self.assertFalse((experiment / "prepared_inputs.json").exists())
+            self.assertFalse((r0 / "last.pt").exists() or (r0 / "tracking").exists())
+            budget_path = experiment / "budget_lock.json"
+            budget = protocol._read_json(budget_path)
+            self.assertEqual(budget["k"], 4)
+            self.assertEqual([row["passed"] for row in budget["r0_at_k"]], [False, True])
+            r0_summary = r0 / "evaluation/validation/R0-full/summary.json"
+
+            token_bank = _write_token_bank(cfg, run, hub)
+            stable = [budget_path, r0_summary, *(path / "complete.json" for path in shards),
+                      *(path / "manifest.json" for path in shards), token_bank / "manifest.json", token_bank / "embeddings.npy"]
+            before = {path: (protocol._digest(path), path.stat().st_mtime_ns) for path in stable}
+            all_log = self._cli(yaml_path, "all", env)
+            self.assertIn("[MF18 SKIP] R0/42 validation evaluation complete", all_log)
+            self.assertLess(all_log.index("[MF18 TRAIN] RA/42"), all_log.index("[MF18 TRAIN] RB/42"))
+            self.assertEqual(all_log.count("[MF18 TOKENS]"), 1)
+            self.assertEqual(before, {path: (protocol._digest(path), path.stat().st_mtime_ns) for path in stable})
+            self.assertEqual(list(token_root.glob("*/manifest.json")), [token_bank / "manifest.json"])
+            comparison = protocol._read_json(experiment / "comparison.validation.json")
+            self.assertEqual(comparison["status"], "complete")
+            self.assertEqual(comparison["provenance"]["token_cache_id"], token_bank.name)
+
+            ra, rb = (experiment / variant / f"seed_{SEED}" for variant in ("RA", "RB"))
+            learned = []
+            for name, directory in (("RA", ra), ("RB", rb)):
+                source = directory / "last.pt"
+                state = torch.load(source, map_location="cpu", weights_only=True)
+                learned.append(state)
+                identity = state["identity"]
+                self.assertEqual((identity["variant"], identity["seed"], identity["run_id"], identity["k"]),
+                                 (name, SEED, RUN_ID, 4))
+                self.assertEqual((state["progress"]["completed_epoch"], state["progress"]["global_step"]), (0, 2))
+                self.assertEqual(state["config"]["model"], {"hidden_dim": 4, "dropout": 0.0})
+                self.assertEqual(state["config"]["output"]["directory"], str(output))
+                optimizer_rows = state["optimizer"]["state"]["state"]
+                self.assertTrue(optimizer_rows)
+                self.assertTrue(all(int(row["step"].item()) == 2 for row in optimizer_rows.values()))
+                fingerprints = identity["fingerprints"]
+                self.assertEqual(fingerprints["budget_sha256"], protocol._digest(budget_path))
+                self.assertEqual(fingerprints["token_bank_manifest_sha256"], protocol._digest(token_bank / "manifest.json"))
+                self.assertEqual(fingerprints["data_sources"]["train_validation_annotations"], hashes["annotations"])
+                summary = protocol._read_json(directory / "evaluation" / "validation" / name / "summary.json")
+                self.assertEqual((summary["identity"]["variant"], summary["identity"]["seed"]), (name, SEED))
+                self.assertEqual(summary["identity"]["reranker_checkpoint_sha256"], protocol._digest(directory / "best.pt"))
+                self.assertEqual(summary["identity"]["candidate_cache_id"], budget["candidate_cache_id"])
+                self.assertEqual(summary["identity"]["protein_order_sha256"], protocol._order_digest(VALIDATION))
+            left, right = learned
+            self.assertEqual(left["identity"]["fingerprints"], right["identity"]["fingerprints"])
+            self.assertTrue(any(not torch.equal(left["model"][key], right["model"][key]) for key in left["model"]))
+            left_moments, right_moments = (state["optimizer"]["state"]["state"] for state in learned)
+            self.assertEqual(left_moments.keys(), right_moments.keys())
+            self.assertTrue(any(not torch.equal(row["exp_avg"], right_moments[key]["exp_avg"])
+                                for key, row in left_moments.items()))
+
+            isolated_output = root / "isolated_runs"
+            isolated_log = self._cli(yaml_path, "RB", {**env, "MF21_OUTPUT_ROOT": str(isolated_output)})
+            self.assertIn("[MF18 TRAIN] RB/42 on cpu", isolated_log)
+            self.assertNotIn("[MF18 TRAIN] RA/42", isolated_log)
+            self.assertEqual(protocol._digest(isolated_output / RUN_ID / "budget_lock.json"), protocol._digest(budget_path))
+            self.assertEqual(before, {path: (protocol._digest(path), path.stat().st_mtime_ns) for path in stable})
+            isolated = isolated_output / RUN_ID / "RB" / f"seed_{SEED}"
+            pairing = [protocol._read_json(path / "training_identity.json") for path in (ra, rb, isolated)]
+            for record in pairing[1:]:
+                self.assertEqual(record["initial"], pairing[0]["initial"])
+                self.assertEqual(record["candidate_order_sha256_by_epoch"], pairing[0]["candidate_order_sha256_by_epoch"])
+            prediction = Path("evaluation/validation/RB/predictions.npz")
+            with np.load(rb / prediction) as shared, np.load(isolated / prediction) as single:
+                for key in ("protein_ids", "go_ids", "labels", "candidate_go_ids"):
+                    np.testing.assert_array_equal(shared[key], single[key])
+                # Float32 CPU logits, identical batch and chunk lengths in each process.
+                np.testing.assert_allclose(shared["scores"], single["scores"], atol=1e-7, rtol=0)
+                max_difference = float(np.max(np.abs(shared["scores"] - single["scores"])))
+            self.assertEqual(protocol._digest(root / "residues/res_esm2_00000.data.npy"), residue_sha)
+            self.assertEqual(protocol._digest(paths["checkpoint"]), hashes["checkpoint"])
+            self.assertFalse((experiment / "experiment_lock.json").exists())
+            self.assertFalse(list(experiment.glob("*/seed_*/evaluation/general")))
+            print(f"[MF21 PASS] synthetic CPU fixture={root} seed={SEED} K=4; "
+                  f"RA/RB each ran 2 steps; isolated RB max logit difference={max_difference:.8g}", flush=True)
