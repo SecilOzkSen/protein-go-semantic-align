@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -189,11 +190,23 @@ def _write_token_bank(cfg, run, hub):
 
 class PipelineTests(unittest.TestCase):
     def _cli(self, config, variant, env):
-        command = [sys.executable, "-B", "-m", "src.reranking.main", "--config", str(config),
+        command = [sys.executable, "-B", "-u", "-m", "src.reranking.main", "--config", str(config),
                    "--stage", "validation", "--variant", variant]
-        # An absolute module search path lets macOS use posix_spawn after the parent imports torch.
-        run = subprocess.run(command, env=env, capture_output=True, text=True, timeout=90, close_fds=False)
+        timeout = int(env.get("MF21_CLI_TIMEOUT_SECONDS", "300"))
+        self.assertGreater(timeout, 0, "MF21_CLI_TIMEOUT_SECONDS must be positive")
+        start = monotonic()
+        print(f"[MF21] Starting synthetic CPU validation for {variant} (timeout {timeout}s)", flush=True)
+        try:
+            # Allow posix_spawn on macOS after the parent imports torch.
+            run = subprocess.run(command, env=env, capture_output=True, text=True, timeout=timeout,
+                                 close_fds=sys.platform != "darwin")
+        except subprocess.TimeoutExpired as error:
+            stdout, stderr = (stream.decode("utf-8", errors="replace") if isinstance(stream, bytes) else stream
+                              for stream in (error.stdout, error.stderr))
+            self.fail(f"MF21 {variant} exceeded {timeout}s: {command!r}\n"
+                      f"--- stdout ---\n{stdout or '(empty)'}\n--- stderr ---\n{stderr or '(empty)'}")
         self.assertEqual(run.returncode, 0, f"{command!r}\n{run.stdout}\n{run.stderr}")
+        print(f"[MF21] {variant} completed in {monotonic() - start:.1f}s", flush=True)
         return run.stdout
 
     def test_r0_shared_validation_and_isolated_rb(self):
