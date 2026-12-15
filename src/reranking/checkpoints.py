@@ -121,7 +121,7 @@ def prepare_checkpoint_run(cfg: Config, seed: int, token_bank: GoTokenBank) -> C
         "token_bank_files": dict(token_bank.manifest["files"]),
         "input_dimensions": {key: archived["architecture"][key] for key in ("d_h", "d_g")},
         "code": {name: _digest(Path(__file__).with_name(name))
-                 for name in ("model.py", "dataset.py", "loss.py", "metrics.py")},
+                 for name in ("model.py", "dataset.py", "device_batches.py", "loss.py", "metrics.py")},
         "runtime": {"torch": str(torch.__version__), "numpy": np.__version__, "cuda": torch.version.cuda},
     }
     config = json.loads(json.dumps(asdict(cfg), default=str, allow_nan=False))

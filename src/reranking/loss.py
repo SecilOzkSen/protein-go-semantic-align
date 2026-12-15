@@ -9,6 +9,15 @@ from torch import nn
 _PAIR_BCE = nn.BCEWithLogitsLoss(reduction="none")
 
 
+def _protein_bce_from_denominators(
+    logits: torch.Tensor, targets: torch.Tensor, denominators: torch.Tensor, n_proteins: int,
+) -> torch.Tensor:
+    """Apply the shared reduction with validated optimizer-step denominators."""
+    dtype = torch.promote_types(logits.dtype, torch.float32)
+    per_pair_loss = _PAIR_BCE(logits.to(dtype), targets.to(device=logits.device, dtype=dtype))
+    return (per_pair_loss / denominators.to(device=logits.device, dtype=dtype)).sum() / n_proteins
+
+
 def _group_counts(
     protein_indices: torch.Tensor, n_proteins: int, valid_mask: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -74,7 +83,4 @@ def protein_bce(
     if bool(((targets != 0) & (targets != 1)).any()):
         raise ValueError("Valid candidates must have binary annotation targets")
 
-    dtype = torch.promote_types(logits.dtype, torch.float32)
-    per_pair_loss = _PAIR_BCE(logits.to(dtype), targets.to(device=logits.device, dtype=dtype))
-    denominators = step_counts[groups].to(device=logits.device, dtype=dtype)
-    return (per_pair_loss / denominators).sum() / step_counts.numel()
+    return _protein_bce_from_denominators(logits, targets, step_counts[groups], step_counts.numel())

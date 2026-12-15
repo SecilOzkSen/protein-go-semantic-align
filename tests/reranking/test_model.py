@@ -11,6 +11,8 @@ import torch
 
 from src.reranking.config import Model, ResolvedVariant
 from src.reranking.dataset import ModelInputs, ProteinCandidates, _check_chunks, collate
+from src.reranking.device_batches import DeviceTokenBank, stage_cuda_tokens
+from src.reranking.evaluate import _score_batch
 from src.reranking.go_tokens import GoTokenBank
 from src.reranking.model import WindowReranker
 from src.reranking.trainer import _optimizer_step
@@ -204,3 +206,62 @@ class ChunkedBackwardTests(unittest.TestCase):
                     torch.testing.assert_close(actual.grad, expected.grad, **GRAD_TOL, msg=name)
                     torch.testing.assert_close(expected, initial[name], atol=0, rtol=0)
                     torch.testing.assert_close(actual, initial[name], atol=0, rtol=0)
+
+
+class DeviceBatchTests(unittest.TestCase):
+    def _check_device_path(self, device, *, amp):
+        proteins, bank = _training_inputs()
+        batch = collate(proteins, chunk_size=4)
+        staged = DeviceTokenBank(bank, device)
+        self.assertEqual(staged.embeddings.dtype, torch.float32)
+        original_chunks = list(batch.iter_chunks(bank))
+        resident_chunks = list(staged.iter_chunks(batch))
+        self.assertEqual(len(original_chunks), len(resident_chunks))
+        for original, resident in zip(original_chunks, resident_chunks):
+            for name, tensor in vars(original.inputs).items():
+                value = getattr(resident.inputs, name)
+                self.assertEqual(value.device, device)
+                torch.testing.assert_close(tensor, value.cpu(), atol=0, rtol=0)
+
+        expected = {"expected_ids": batch.pairs.go_ids.reshape(2, 3).numpy(),
+                    "expected_raw": batch.raw_scores.reshape(2, 3).numpy(),
+                    "expected_labels": batch.pairs.labels.reshape(2, 3).numpy()}
+        devices = [device.index] if device.type == "cuda" else []
+        for variant in (RA, RB):
+            with self.subTest(variant=variant.variant), torch.random.fork_rng(devices=devices):
+                torch.manual_seed(SEED)
+                reference = WindowReranker(2, 2, variant).to(device)
+                optimized = WindowReranker(2, 2, variant).to(device)
+                optimized.load_state_dict(reference.state_dict())
+                previous = torch.optim.AdamW(reference.parameters(), lr=.001)
+                current = torch.optim.AdamW(optimized.parameters(), lr=.001)
+                loss = _optimizer_step(reference, previous, batch, bank, device, amp)
+                resident_loss = _optimizer_step(optimized, current, batch, bank, device, amp, staged)
+                self.assertAlmostEqual(resident_loss, loss, places=6)
+                for name, parameter in reference.named_parameters():
+                    other = optimized.get_parameter(name)
+                    torch.testing.assert_close(other.grad, parameter.grad, **GRAD_TOL, msg=name)
+                    torch.testing.assert_close(other, parameter, **GRAD_TOL, msg=name)
+                with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
+                    logits = _score_batch(reference.eval(), batch, bank, device=device, **expected)
+                    resident_logits = _score_batch(reference, batch, bank, device=device, device_tokens=staged, **expected)
+                np.testing.assert_array_equal(logits, resident_logits)
+
+    def test_staged_inputs_optimizer_step_and_validation_match_on_cpu(self):
+        self._check_device_path(torch.device("cpu"), amp=False)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA runner required for the resident bank parity test")
+    def test_staged_inputs_optimizer_step_and_validation_match_on_cuda(self):
+        self._check_device_path(torch.device("cuda", torch.cuda.current_device()), amp=torch.cuda.is_bf16_supported())
+
+    def test_low_vram_keeps_streaming_path(self):
+        _, bank = _training_inputs()
+        with patch.object(torch.cuda, "mem_get_info", return_value=(128, 4096)):
+            self.assertIsNone(stage_cuda_tokens(bank, torch.device("cuda:0")))
+
+    def test_stager_rejects_a_fully_masked_window_before_upload(self):
+        proteins, bank = _training_inputs()
+        batch = collate(proteins, chunk_size=4)
+        invalid = replace(batch, window_masks=torch.zeros_like(batch.window_masks))
+        with self.assertRaisesRegex(ValueError, "at least one valid residue"):
+            next(DeviceTokenBank(bank, torch.device("cpu")).iter_chunks(invalid))

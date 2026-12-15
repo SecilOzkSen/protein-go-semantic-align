@@ -34,8 +34,8 @@ class WindowReranker(nn.Module):
             nn.Linear(width, 1),
         )
 
-    def forward(self, inputs: ModelInputs) -> torch.Tensor:
-        """Return one unscaled reranker logit per candidate pair."""
+    def forward(self, inputs: ModelInputs, *, window_mask_checked: bool = False) -> torch.Tensor:
+        """Return one logit per pair; the device batch loader can validate masks before upload."""
         residue, go = inputs.residue, inputs.go_tokens
         window_mask, token_mask = inputs.residue_mask, inputs.go_token_mask
         present, raw = inputs.segment_present, inputs.raw_scores
@@ -48,7 +48,7 @@ class WindowReranker(nn.Module):
                 or present.shape != go.shape[:2]
                 or any(mask.dtype != torch.bool for mask in (window_mask, token_mask, present))):
             raise ValueError("Expected aligned boolean residue, GO token, and segment masks")
-        if not bool(window_mask.any(dim=1).all()):
+        if not window_mask_checked and not bool(window_mask.any(dim=1).all()):
             raise ValueError("Every candidate window must contain at least one valid residue")
 
         token_mask = token_mask & present.unsqueeze(-1)

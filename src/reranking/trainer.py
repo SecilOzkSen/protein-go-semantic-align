@@ -18,9 +18,10 @@ from src.reranking.candidates import _atomic_json, _exclusive, _json_bytes
 from src.reranking.checkpoints import CheckpointRun, EpochState, prepare_checkpoint_run, restore_training, save_epoch
 from src.reranking.config import Config, load_config, resolve_variant
 from src.reranking.dataset import CandidateBatch, CandidateDataset, collate
+from src.reranking.device_batches import DeviceTokenBank, stage_cuda_tokens
 from src.reranking.evaluate import evaluate_variant, open_cached_token_bank
 from src.reranking.go_tokens import GoTokenBank
-from src.reranking.loss import protein_bce, protein_candidate_counts
+from src.reranking.loss import _protein_bce_from_denominators, protein_bce, protein_candidate_counts
 from src.reranking.model import WindowReranker
 from src.reranking.protocol import _digest, _read_json, _require
 from src.reranking.tracking import RunLogger
@@ -86,17 +87,35 @@ def _paired_record(context: CheckpointRun, initial: dict, history: tuple[dict, .
 def _optimizer_step(
     model: WindowReranker, optimizer: torch.optim.Optimizer, batch: CandidateBatch,
     token_bank: GoTokenBank, device: torch.device, autocast_enabled: bool,
+    device_tokens: DeviceTokenBank | None = None,
 ) -> float:
     counts = protein_candidate_counts(batch.pairs.protein_indices, len(batch.protein_ids))
     optimizer.zero_grad(set_to_none=True)
     total = torch.zeros((), device=device)
     seen = 0
-    for chunk in batch.iter_chunks(token_bank):
-        inputs = replace(chunk.inputs, **{field.name: getattr(chunk.inputs, field.name).to(device)
-                                         for field in fields(chunk.inputs)})
+    if device_tokens is None:
+        chunks = batch.iter_chunks(token_bank)
+    else:
+        _require(device_tokens.source is token_bank and device_tokens.device == device,
+                 "Resident GO tokens differ from the active bank or device")
+        labels = batch.pairs.labels
+        _require(bool(((labels == 0) | (labels == 1)).all()), "Valid candidates must have binary annotation targets")
+        targets = labels.to(device, non_blocking=True)
+        denominators = counts[batch.pairs.protein_indices].to(device, non_blocking=True)
+        chunks = device_tokens.iter_chunks(batch)
+    for chunk in chunks:
+        inputs = chunk.inputs
+        if device_tokens is None:
+            inputs = replace(inputs, **{field.name: getattr(inputs, field.name).to(device) for field in fields(inputs)})
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
-            logits = model(inputs)
-            loss = protein_bce(logits, chunk.pairs.labels, chunk.pairs.protein_indices, candidate_counts=counts)
+            if device_tokens is None:
+                logits = model(inputs)
+                loss = protein_bce(logits, chunk.pairs.labels, chunk.pairs.protein_indices, candidate_counts=counts)
+            else:
+                logits = model(inputs, window_mask_checked=True)
+                rows = slice(seen, seen + len(chunk.pairs.labels))
+                _require(logits.shape == targets[rows].shape, "Reranker returned misaligned training logits")
+                loss = _protein_bce_from_denominators(logits, targets[rows], denominators[rows], counts.numel())
         loss.backward()
         total += loss.detach()
         seen += logits.numel()
@@ -111,9 +130,10 @@ def _optimizer_step(
 def _train_epoch(
     cfg: Config, model: WindowReranker, optimizer: torch.optim.Optimizer, dataset: CandidateDataset,
     token_bank: GoTokenBank, generator: torch.Generator, logger: RunLogger, step: int,
+    device_tokens: DeviceTokenBank | None = None,
 ) -> tuple[int, float, str]:
     model.train()
-    device = torch.device(cfg.runtime.device)
+    device = next(model.parameters()).device
     amp = cfg.runtime.training_autocast == "bfloat16"
     size = cfg.optimizer.batch_size
     order = torch.randperm(len(dataset), generator=generator).tolist()
@@ -127,9 +147,7 @@ def _train_epoch(
         batch = collate(proteins, chunk_size=cfg.runtime.candidate_chunk_size)
         digest.update(_json_bytes(batch.protein_ids))
         digest.update(batch.pairs.go_ids.numpy().astype("<i8", copy=False).tobytes())
-        loss = _optimizer_step(model, optimizer, batch, token_bank, device, amp)
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
+        loss = _optimizer_step(model, optimizer, batch, token_bank, device, amp, device_tokens)
         peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
         step += 1
         epoch_loss += loss * len(proteins)
@@ -171,14 +189,16 @@ def fit(cfg: Config, seed: int, token_bank: GoTokenBank) -> EpochState:
         if state.next_epoch >= cfg.optimizer.epochs or state.patience_count >= cfg.optimizer.patience:
             return state
     next_epoch, step = (state.next_epoch, state.global_step) if state is not None else (0, 0)
+    device_tokens = stage_cuda_tokens(token_bank, next(model.parameters()).device)
     with RunLogger(cfg, seed, k=context.k, token_cache_id=token_bank.directory.name, resume_state=state,
                    generators=training["generators"]) as logger:
         for epoch in range(next_epoch, cfg.optimizer.epochs):
-            step, train_bce, order_hash = _train_epoch(cfg, model, optimizer, dataset, token_bank, sampler, logger, step)
+            step, train_bce, order_hash = _train_epoch(cfg, model, optimizer, dataset, token_bank, sampler,
+                                                      logger, step, device_tokens)
             optimizer.zero_grad(set_to_none=True)
             started = perf_counter()
             validation = evaluate_variant(cfg, "validation", seed=seed, token_bank=token_bank,
-                                          model=model, save=False)[cfg.variant]
+                                          model=model, save=False, device_tokens=device_tokens)[cfg.variant]
             score = float(validation.metrics[_SELECTION])
             threshold = float(validation.metrics["benchmark_best_threshold"])
             _require(math.isfinite(score) and 0 <= threshold <= 1, "Invalid validation score or threshold")

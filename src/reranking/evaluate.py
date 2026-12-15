@@ -23,6 +23,7 @@ from src.reranking.protocol import Protocol, _digest, _require, _read_json, buil
 
 if TYPE_CHECKING:
     from src.reranking.dataset import CandidateBatch
+    from src.reranking.device_batches import DeviceTokenBank
     from src.reranking.go_tokens import GoTokenBank
     from src.reranking.model import WindowReranker
 
@@ -82,14 +83,22 @@ def _native_top_k(raw: np.ndarray, k: int, batch_size: int) -> np.ndarray:
 def _score_batch(
     model: WindowReranker, batch: CandidateBatch, token_bank: GoTokenBank, *,
     expected_ids: np.ndarray, expected_raw: np.ndarray, expected_labels: np.ndarray, device,
+    device_tokens: DeviceTokenBank | None = None,
 ) -> np.ndarray:
     import torch
 
     k = expected_ids.shape[1]
     values = np.empty(expected_ids.size, dtype=np.float32)
+    if device_tokens is None:
+        chunks = batch.iter_chunks(token_bank)
+    else:
+        _require(device_tokens.source is token_bank and device_tokens.device == torch.device(device),
+                 "Resident GO tokens differ from the active bank or device")
+        chunks = device_tokens.iter_chunks(batch)
+        gpu_values = torch.empty(expected_ids.size, dtype=torch.float32, device=device)
     seen = np.zeros(expected_ids.size, dtype=bool)
     offset = 0
-    for chunk in batch.iter_chunks(token_bank):
+    for chunk in chunks:
         pair = chunk.pairs
         groups, ids, ranks = (getattr(pair, key).numpy() for key in ("protein_indices", "go_ids", "ranks"))
         size = len(ids)
@@ -103,24 +112,35 @@ def _score_batch(
         _require(np.array_equal(indices, np.arange(offset, offset + size))
                  and np.array_equal(ids, expected_ids[groups, ranks - 1]),
                  "Protein or GO candidate order differs from the audited locked prefix")
+        rows = slice(offset, offset + size)
+        raw = chunk.inputs.raw_scores if device_tokens is None else batch.raw_scores[rows]
         _require(np.array_equal(pair.labels.numpy(), expected_labels[groups, ranks - 1])
-                 and np.array_equal(chunk.inputs.raw_scores.numpy(), expected_raw[groups, ranks - 1]),
+                 and np.array_equal(raw.numpy(), expected_raw[groups, ranks - 1]),
                  "Candidate annotations or RAW values changed during collation")
-        inputs = replace(chunk.inputs, **{field.name: getattr(chunk.inputs, field.name).to(device)
-                                         for field in fields(chunk.inputs)})
-        logits = model(inputs)
+        if device_tokens is None:
+            inputs = replace(chunk.inputs, **{field.name: getattr(chunk.inputs, field.name).to(device)
+                                             for field in fields(chunk.inputs)})
+            logits = model(inputs)
+        else:
+            logits = model(chunk.inputs, window_mask_checked=True)
         _require(logits.shape == (size,), "Reranker returned a missing or extra logit row")
-        values[indices] = logits.float().cpu().numpy()
-        _require(bool(np.isfinite(values[indices]).all()), "Nonfinite reranker logit")
+        if device_tokens is None:
+            values[indices] = logits.float().cpu().numpy()
+        else:
+            gpu_values[rows].copy_(logits)
         seen[indices] = True
         offset += size
     _require(offset == len(values) and bool(seen.all()), "Missing reranker candidate rows")
+    if device_tokens is not None:
+        values = gpu_values.cpu().numpy()
+    _require(bool(np.isfinite(values).all()), "Nonfinite reranker logit")
     return values.reshape(expected_ids.shape)
 
 
-def _reranked(cfg, protocol, labels, k, lock_sha, token_bank, model, general_raw):
+def _reranked(cfg, protocol, labels, k, lock_sha, token_bank, model, general_raw, device_tokens):
     import torch
     from src.reranking.dataset import CandidateDataset, collate
+    from src.reranking.device_batches import stage_cuda_tokens
 
     setup_start = perf_counter()
     dataset = CandidateDataset(cfg, protocol.split, token_bank)
@@ -130,6 +150,9 @@ def _reranked(cfg, protocol, labels, k, lock_sha, token_bank, model, general_raw
     active_device = next(model.parameters()).device
     _require(active_device.type == device.type and (device.index is None or active_device.index == device.index),
              "Reranker device differs from the configured runtime")
+    device = active_device
+    if device_tokens is None:
+        device_tokens = stage_cuda_tokens(token_bank, device)
     columns = np.empty((len(labels), k), dtype=np.int64)
     logits = np.empty(columns.shape, dtype=np.float32)
     go_index = {go: index for index, go in enumerate(protocol.go_ids)}
@@ -168,6 +191,7 @@ def _reranked(cfg, protocol, labels, k, lock_sha, token_bank, model, general_raw
                     model, batch, token_bank, expected_ids=ids,
                     expected_raw=np.stack([row.raw_scores.numpy() for row in rows]),
                     expected_labels=np.take_along_axis(labels[first:end], picked, axis=1), device=device,
+                    device_tokens=device_tokens,
                 )
                 columns[first:end] = picked
         if device.type == "cuda":
@@ -263,6 +287,7 @@ def _save_results(directory: Path, results: dict[str, Evaluation]) -> None:
 def evaluate_variant(
     cfg: Config, split: EvalSplit, *, seed: int | None = None, token_bank: GoTokenBank | None = None,
     model: WindowReranker | None = None, save: bool = True,
+    device_tokens: DeviceTokenBank | None = None,
 ) -> dict[str, Evaluation]:
     """Evaluate R0-full/R0@K or the selected learned variant.
 
@@ -273,7 +298,7 @@ def evaluate_variant(
     _require(model is None or (split == "validation" and cfg.variant in ("RA", "RB")),
              "A live reranker can only be evaluated on validation")
     if cfg.variant == "R0":
-        _require(token_bank is None, "R0 reads archived RAW scores without a token bank")
+        _require(token_bank is None and device_tokens is None, "R0 reads archived RAW scores without a token bank")
         cfg = replace(cfg, tokens=None)
     else:
         _require(token_bank is not None, "RA and RB require the completed MF09 token bank")
@@ -372,6 +397,7 @@ def evaluate_variant(
         setup = perf_counter() - start
         logits, columns, dataset_setup, seconds, peak = _reranked(
             cfg, protocol, labels, k, lock_sha, token_bank, model, archive["scores"] if archive is not None else None,
+            device_tokens,
         )
         cost = {"setup_seconds": setup + dataset_setup, "reranker_seconds": seconds, "peak_gpu_memory_bytes": peak,
                 "shared_extraction_included": False}
