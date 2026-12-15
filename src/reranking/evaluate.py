@@ -384,6 +384,20 @@ def evaluate_variant(
     return results
 
 
+def open_cached_token_bank(cfg: Config, directory: Path) -> GoTokenBank:
+    """Open a completed MF09 bank for the checkpoint input audit."""
+    from src.reranking.go_tokens import _open_bank
+
+    directory = directory.resolve()
+    _require(cfg.tokens is not None and directory.parent == cfg.tokens.cache_dir.resolve(),
+             "Use a completed token bank under the shared YAML cache directory")
+    manifest = _read_json(directory / "manifest.json")
+    identity = manifest["identity"]
+    _require(directory.name == hashlib.sha256(_json_bytes(identity)).hexdigest(),
+             "Token bank directory differs from its shared MF09 identity")
+    return _open_bank(directory, identity, tuple(manifest["go_ids"]), verify=False)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
@@ -395,17 +409,8 @@ def main() -> None:
     cfg = load_config(args.config, variant=args.variant, skip_r0_tokens=True)
     bank = None
     if cfg.variant != "R0":
-        from src.reranking.go_tokens import _open_bank
-
-        _require(args.token_bank is not None and cfg.tokens is not None,
-                 "RA and RB evaluation requires --token-bank")
-        directory = args.token_bank.resolve()
-        manifest = _read_json(directory / "manifest.json")
-        identity = manifest["identity"]
-        _require(directory.parent == cfg.tokens.cache_dir.resolve()
-                 and directory.name == hashlib.sha256(_json_bytes(identity)).hexdigest(),
-                 "Token bank directory differs from its shared MF09 identity")
-        bank = _open_bank(directory, identity, tuple(manifest["go_ids"]), verify=False)
+        _require(args.token_bank is not None, "RA and RB evaluation requires --token-bank")
+        bank = open_cached_token_bank(cfg, args.token_bank)
     else:
         _require(args.token_bank is None, "R0 does not take --token-bank")
     for result in evaluate_variant(cfg, args.split, seed=args.seed, token_bank=bank).values():

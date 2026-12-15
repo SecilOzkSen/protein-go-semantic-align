@@ -101,9 +101,9 @@ def _development_references(labels, train, validation, active, go_int):
 
 
 def build_protocol(cfg: Config, split: SplitName, *, audit_general: bool = True) -> Protocol:
-    """Audit a split, optionally omitting General sidecars for budget selection."""
+    """Audit a split, optionally omitting General sidecars during development."""
     _require(split in ("train", "validation", "general"), f"Unsupported protocol split: {split}")
-    _require(audit_general or split == "validation", "Only validation may omit the General identity audit")
+    _require(audit_general or split != "general", "General evaluation requires the General identity audit")
 
     import torch
     from src.ablations.b3_frequency_infonce.data import go_int, read_go_ids, read_protein_ids

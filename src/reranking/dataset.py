@@ -156,7 +156,7 @@ class CandidateDataset(Dataset):
         bank_ids = set(token_bank.go_ids)
         observed = set()
         for shard in load_candidates(cfg, split, k=self.k, k_lock=lock_path if split == "general" else None,
-                                     include_targets=True):
+                                     include_targets=True, audit_general=split == "general"):
             missing = set(shard.go_order) - bank_ids
             _require(not missing, f"{split} GO IDs missing from the shared token bank: {sorted(missing)[:10]}")
             _require(shard.split == split and shard.targets is not None, f"Missing audited {split} targets")
