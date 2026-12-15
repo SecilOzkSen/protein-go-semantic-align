@@ -338,16 +338,21 @@ def resolve_variant(cfg: Config, variant: Variant) -> ResolvedVariant:
                            cfg.bce if learned else None, cfg.optimizer if learned else None)
 
 
-def load_config(path: Union[str, Path], *, skip_r0_tokens: bool = False) -> Config:
-    """Read one YAML and validate its complete schema and selected variant."""
+def load_config(
+    path: Union[str, Path], *, variant: Variant | None = None, skip_r0_tokens: bool = False,
+) -> Config:
+    """Read and validate one YAML after applying an optional variant override."""
     path = Path(path).expanduser().resolve()
     with path.open(encoding="utf-8") as handle:
         try:
             raw = yaml.load(handle, Loader=_StrictLoader)
         except yaml.YAMLError as exc:
             raise ValueError(f"Invalid YAML in {path}: {exc}") from exc
-    if skip_r0_tokens and isinstance(raw, dict) and raw.get("variant") == "R0":
-        raw = {**raw, "tokens": None}
+    if isinstance(raw, dict):
+        if variant is not None:
+            raw["variant"] = variant
+        if skip_r0_tokens and raw.get("variant") == "R0":
+            raw["tokens"] = None
     cfg = _decode(raw, Config, "config", path.parent)
     resolve_variant(cfg, cfg.variant)
     return cfg

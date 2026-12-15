@@ -387,11 +387,12 @@ def evaluate_variant(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--variant", choices=("R0", "RA", "RB"), help="Override the YAML variant for this evaluation")
     parser.add_argument("--split", choices=("validation", "general"), default="validation")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--token-bank", type=Path, help="Completed MF09 token cache for RA or RB")
     args = parser.parse_args()
-    cfg = load_config(args.config, skip_r0_tokens=True)
+    cfg = load_config(args.config, variant=args.variant, skip_r0_tokens=True)
     bank = None
     if cfg.variant != "R0":
         from src.reranking.go_tokens import _open_bank
