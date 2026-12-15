@@ -1,0 +1,206 @@
+"""CPU regressions for the shared model and production chunked backward path."""
+
+from dataclasses import replace
+import math
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+from src.reranking.config import Model, ResolvedVariant
+from src.reranking.dataset import ModelInputs, ProteinCandidates, _check_chunks, collate
+from src.reranking.go_tokens import GoTokenBank
+from src.reranking.model import WindowReranker
+from src.reranking.trainer import _optimizer_step
+
+
+SEED = 42
+RA = ResolvedVariant("RA", "mean", "fixture", (), Model(hidden_dim=2, dropout=0.0), None, None, None)
+RB = replace(RA, variant="RB", pooling="attention")
+# Float32 dot products, softmax, and multi-chunk gradient sums round at different points.
+READOUT_TOL = {"atol": 1e-6, "rtol": 1e-6}
+GRAD_TOL = {"atol": 2e-7, "rtol": 1e-5}
+
+
+def _controlled_state(model):
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+        model.residue_projection.weight.copy_(torch.eye(2))
+        model.go_projection.weight.copy_(torch.eye(2))
+        # Read q[0] and context[0] from each segment, plus the RAW score.
+        model.head[0].weight[0, [0, 2, 6, 8, 12]] = 1
+        model.head[0].bias[0] = 1
+        model.head[3].weight[0, 0] = 1
+    return model.state_dict()
+
+
+def _inputs():
+    return ModelInputs(
+        residue=torch.tensor([[[2., 1.], [2., 3.], [9., 8.]]]),
+        residue_mask=torch.tensor([[True, True, False]]),
+        go_tokens=torch.tensor([[[[1., 0.], [3., 4.]], [[5., 6.], [7., 8.]]]]),
+        go_token_mask=torch.tensor([[[True, False], [True, True]]]),
+        segment_present=torch.tensor([[True, False]]),
+        raw_scores=torch.tensor([.25]),
+    )
+
+
+def _score_and_features(model, inputs):
+    features = []
+    hook = model.head.register_forward_pre_hook(lambda _, args: features.append(args[0].detach().clone()))
+    try:
+        with torch.no_grad():
+            logits = model(inputs)
+    finally:
+        hook.remove()
+    return logits, features[0]
+
+
+class ReadoutTests(unittest.TestCase):
+    def setUp(self):
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(SEED)
+            self.ra = WindowReranker(2, 2, RA).eval()
+            self.rb = WindowReranker(2, 2, RB).eval()
+        self.rb.load_state_dict(_controlled_state(self.ra), strict=True)
+
+    def test_shared_parameter_layout_accepts_the_same_state_dict(self):
+        ra = dict(self.ra.named_parameters())
+        rb = dict(self.rb.named_parameters())
+        self.assertEqual({name: p.shape for name, p in ra.items()}, {name: p.shape for name, p in rb.items()})
+        self.assertEqual(sum(p.numel() for p in ra.values()), sum(p.numel() for p in rb.values()))
+        for name in ra:
+            torch.testing.assert_close(ra[name], rb[name], atol=0, rtol=0)
+        self.ra.load_state_dict(self.rb.state_dict(), strict=True)
+
+    def test_one_residue_has_the_same_context_and_logit(self):
+        inputs = replace(_inputs(), residue_mask=torch.tensor([[True, False, False]]))
+        expected_context = torch.tensor([[2., 1.]])
+        for model in (self.ra, self.rb):
+            with self.subTest(pooling=model.pooling):
+                logits, features = _score_and_features(model, inputs)
+                torch.testing.assert_close(features[:, 2:4], expected_context, **READOUT_TOL)
+                torch.testing.assert_close(logits, torch.tensor([4.25]), **READOUT_TOL)
+
+    def _attention_score(self, inputs):
+        # Observe the actual attention passed to the value multiplication while leaving bmm intact.
+        with patch.object(torch, "bmm", wraps=torch.bmm) as multiply:
+            logits, features = _score_and_features(self.rb, inputs)
+        return logits, features, multiply.call_args.args[0][0, 0]
+
+    def test_distinct_residues_with_equal_query_scores_have_uniform_attention(self):
+        inputs = _inputs()
+        ra_logits, ra_features = _score_and_features(self.ra, inputs)
+        rb_logits, rb_features, weights = self._attention_score(inputs)
+        torch.testing.assert_close(weights, torch.tensor([.5, .5, 0.]), **READOUT_TOL)
+        torch.testing.assert_close(rb_features[:, 2:4], torch.tensor([[2., 2.]]), **READOUT_TOL)
+        torch.testing.assert_close(rb_features, ra_features, **READOUT_TOL)
+        torch.testing.assert_close(rb_logits, ra_logits, **READOUT_TOL)
+        torch.testing.assert_close(rb_logits, torch.tensor([4.25]), **READOUT_TOL)
+
+    def test_nonuniform_attention_matches_the_analytic_weights_and_context(self):
+        inputs = _inputs()
+        token_component = math.sqrt(2) * math.log(3)
+        tokens = inputs.go_tokens.clone()
+        tokens[0, 0, 0] = torch.tensor([token_component, 0.])
+        inputs = replace(inputs, go_tokens=tokens, residue=torch.tensor([[[0., 2.], [1., 4.], [9., 8.]]]))
+        logits, features, weights = self._attention_score(inputs)
+        # Scaled scores are 0 and log(3). The masked residue receives zero mass.
+        torch.testing.assert_close(weights, torch.tensor([.25, .75, 0.]), **READOUT_TOL)
+        torch.testing.assert_close(features[:, 2:4], torch.tensor([[.75, 3.5]]), **READOUT_TOL)
+        torch.testing.assert_close(logits, torch.tensor([2. + token_component]), **READOUT_TOL)
+
+    def test_masked_inputs_are_inert_and_absent_definition_features_are_zero(self):
+        inputs = _inputs()
+        residue = inputs.residue.clone()
+        tokens = inputs.go_tokens.clone()
+        residue[0, 2] = torch.tensor([-90., 51.])
+        tokens[0, 0, 1] = torch.tensor([31., -75.])
+        tokens[0, 1] = torch.tensor([[-46., 21.], [89., -54.]])
+        changed = replace(inputs, residue=residue, go_tokens=tokens)
+        for model in (self.ra, self.rb):
+            with self.subTest(pooling=model.pooling):
+                logits, features = _score_and_features(model, inputs)
+                modified_logits, modified_features = _score_and_features(model, changed)
+                self.assertTrue(bool(torch.isfinite(modified_logits).all()))
+                torch.testing.assert_close(modified_logits, logits, **READOUT_TOL)
+                torch.testing.assert_close(modified_features, features, **READOUT_TOL)
+                torch.testing.assert_close(features[:, 6:12], torch.zeros(1, 6), atol=0, rtol=0)
+
+    def test_empty_residue_window_is_rejected(self):
+        inputs = _inputs()
+        inputs = replace(inputs, residue_mask=torch.zeros_like(inputs.residue_mask))
+        for model in (self.ra, self.rb):
+            with self.subTest(pooling=model.pooling), self.assertRaisesRegex(ValueError, "at least one valid residue"):
+                model(inputs)
+
+    def test_ra_logit_depends_on_the_valid_go_query(self):
+        inputs = _inputs()
+        tokens = inputs.go_tokens.clone()
+        tokens[0, 0, 0, 0] = 3
+        baseline, baseline_features = _score_and_features(self.ra, inputs)
+        changed, changed_features = _score_and_features(self.ra, replace(inputs, go_tokens=tokens))
+        torch.testing.assert_close(baseline_features[:, 2:4], changed_features[:, 2:4], atol=0, rtol=0)
+        torch.testing.assert_close(baseline, torch.tensor([4.25]), **READOUT_TOL)
+        torch.testing.assert_close(changed, torch.tensor([6.25]), **READOUT_TOL)
+
+
+def _training_inputs():
+    rng = np.random.default_rng(SEED)
+    location = Path("synthetic-token-bank")
+    ids = (10, 20, 30)
+    shape = (3, 2, 2)
+    bank = GoTokenBank(
+        location, ids, {}, False, {go: index for index, go in enumerate(ids)},
+        rng.normal(scale=.25, size=(*shape, 2)).astype(np.float32),
+        {"input_ids": np.ones(shape, dtype=np.int64), "attention_mask": np.ones(shape, dtype=bool),
+         "special_tokens_mask": np.zeros(shape, dtype=bool),
+         "segment_present": np.array([[True, True], [True, False], [True, True]])},
+    )
+    proteins = []
+    for pid, order, references in (("P0", ids, frozenset({10, 30})), ("P1", (20, 30, 10), frozenset({40}))):
+        windows = torch.from_numpy(rng.normal(scale=.25, size=(2, 3, 2)).astype(np.float32))
+        proteins.append(ProteinCandidates(
+            pid, location, torch.tensor(order), torch.arange(1, 4), torch.tensor([.4, .1, -.2]),
+            torch.tensor([go in references for go in order]), references, references, windows,
+            torch.tensor([[True, True, False], [True, True, True]]), torch.tensor([0, 0, 1]),
+        ))
+    return proteins, bank
+
+
+class ChunkedBackwardTests(unittest.TestCase):
+    def test_production_chunked_backward_matches_full_batch_for_both_variants(self):
+        proteins, bank = _training_inputs()
+        full = collate(proteins, chunk_size=6)
+        chunked = collate(proteins, chunk_size=4)
+        self.assertEqual(_check_chunks(full, bank), _check_chunks(chunked, bank))
+        # The first slice crosses protein boundaries and the second slice is short.
+        self.assertEqual([len(chunk.pairs.labels) for chunk in chunked.iter_chunks(bank)], [4, 2])
+        fixed = next(full.iter_chunks(bank))
+        for resolved in (RA, RB):
+            with self.subTest(variant=resolved.variant), torch.random.fork_rng(devices=[]):
+                torch.manual_seed(SEED)
+                reference = WindowReranker(2, 2, resolved)
+                split = WindowReranker(2, 2, resolved)
+                initial = {name: tensor.clone() for name, tensor in reference.state_dict().items()}
+                split.load_state_dict(initial, strict=True)
+                with torch.no_grad():
+                    logits = reference(fixed.inputs).tolist()
+                pair_bce = [math.log1p(math.exp(-logit if target else logit))
+                            for logit, target in zip(logits, [1, 0, 1, 0, 0, 0])]
+                expected_loss = (sum(pair_bce[:3]) / 3 + sum(pair_bce[3:]) / 3) / 2
+                losses = []
+                for model, batch in ((reference, full), (split, chunked)):
+                    optimizer = torch.optim.AdamW(model.parameters(), lr=0)
+                    losses.append(_optimizer_step(model, optimizer, batch, bank, torch.device("cpu"), False))
+                self.assertAlmostEqual(losses[0], expected_loss, places=6)
+                self.assertAlmostEqual(losses[1], losses[0], places=6)
+                self.assertTrue(any(bool(parameter.grad.abs().max() > 0) for parameter in reference.parameters()))
+                for name, expected in reference.named_parameters():
+                    actual = split.get_parameter(name)
+                    torch.testing.assert_close(actual.grad, expected.grad, **GRAD_TOL, msg=name)
+                    torch.testing.assert_close(expected, initial[name], atol=0, rtol=0)
+                    torch.testing.assert_close(actual, initial[name], atol=0, rtol=0)
