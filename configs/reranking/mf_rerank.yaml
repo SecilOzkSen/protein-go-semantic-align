@@ -88,6 +88,8 @@ runtime:
   # Proposed reranker settings. The frozen scorer retains its checkpoint chunking.
   candidate_chunk_size: 16
   training_autocast: bfloat16
+  # WIN03 enables this only after the matched RunPod timing and parity check.
+  reuse_validation_dataset: false
 
 checks:
   replay_pairs: 2

@@ -20,7 +20,7 @@ from src.reranking.checkpoints import (CheckpointRun, EpochState, _legacy_window
 from src.reranking.config import LEARNED_VARIANTS, WINDOW_VARIANTS, Config, load_config, resolve_variant
 from src.reranking.dataset import CandidateBatch, CandidateDataset, collate
 from src.reranking.device_batches import DeviceTokenBank, stage_cuda_tokens
-from src.reranking.evaluate import evaluate_variant, open_cached_token_bank
+from src.reranking.evaluate import evaluate_variant, open_cached_token_bank, prepare_validation_dataset
 from src.reranking.go_tokens import GoTokenBank
 from src.reranking.loss import _protein_bce_from_denominators, protein_bce, protein_candidate_counts
 from src.reranking.model import WindowReranker
@@ -30,9 +30,11 @@ from src.reranking.tracking import RunLogger
 
 _SELECTION = "benchmark_protein_fmax"
 _PAIRING_FORMAT = "mf-reranker-training-order-v1"
+_WIN01_TRAINER_SHA256 = "641f55dd9a2395d3ef3338854d876117917634b46880ce1b300968965c1ae3fa"
 _LEGACY_TRAINER_SHA256 = (
     "91022c2a89a9417a02108b8630264da83c5b6869c5137e134d8cf65b77591e73",  # 870caf3
     "36b327a5c053995f0270193ddb46ee1998fa4424e1ca844ae025b13a8a8a4066",  # 2f6a799
+    _WIN01_TRAINER_SHA256,
 )
 
 
@@ -47,6 +49,8 @@ def _parameter_hash(model: WindowReranker) -> str:
 
 def _initial_identity(context: CheckpointRun, model: WindowReranker, n_proteins: int) -> dict:
     settings = {key: context.config[key] for key in ("model", "bce", "optimizer", "runtime")}
+    settings["runtime"] = {key: value for key, value in settings["runtime"].items()
+                           if key != "reuse_validation_dataset"}
     first_order = torch.randperm(n_proteins, generator=torch.Generator().manual_seed(context.run.seed))
     return {
         "parameter_sha256": _parameter_hash(model),
@@ -72,7 +76,8 @@ def _paired_record(context: CheckpointRun, initial: dict, history: tuple[dict, .
         records.append((run.directory.parent.parent / peer / run.directory.name / file_name, peer))
         legacy = hashlib.sha256(_json_bytes(_legacy_window_fingerprints(context.fingerprints))).hexdigest()
         compatible.extend({**initial, "input_fingerprints_sha256": legacy, "trainer_source_sha256": sha}
-                          for sha in _LEGACY_TRAINER_SHA256)
+                          for sha in _LEGACY_TRAINER_SHA256 if sha != _WIN01_TRAINER_SHA256)
+        compatible.append({**initial, "trainer_source_sha256": _WIN01_TRAINER_SHA256})
     order = [row["candidate_order_sha256"] for row in history]
     for existing, variant in records:
         if not existing.exists():
@@ -207,6 +212,7 @@ def fit(cfg: Config, seed: int, token_bank: GoTokenBank) -> EpochState:
             return state
     next_epoch, step = (state.next_epoch, state.global_step) if state is not None else (0, 0)
     device_tokens = stage_cuda_tokens(token_bank, next(model.parameters()).device)
+    validation_dataset = None
     with RunLogger(cfg, seed, k=context.k, token_cache_id=token_bank.directory.name, resume_state=state,
                    generators=training["generators"]) as logger:
         for epoch in range(next_epoch, epochs):
@@ -220,8 +226,13 @@ def fit(cfg: Config, seed: int, token_bank: GoTokenBank) -> EpochState:
             optimizer.zero_grad(set_to_none=True)
             logger.log_validation_start(step=step, epoch=epoch)
             started = perf_counter()
+            prepare_seconds = 0.0
+            if cfg.runtime.reuse_validation_dataset and validation_dataset is None:
+                validation_dataset = prepare_validation_dataset(cfg, token_bank, context.k)
+                prepare_seconds = perf_counter() - started
             validation = evaluate_variant(cfg, "validation", seed=seed, token_bank=token_bank,
-                                          model=model, save=False, device_tokens=device_tokens)[cfg.variant]
+                                          model=model, save=False, device_tokens=device_tokens,
+                                          validation_dataset=validation_dataset)[cfg.variant]
             score = float(validation.metrics[_SELECTION])
             threshold = float(validation.metrics["benchmark_best_threshold"])
             _require(math.isfinite(score) and 0 <= threshold <= 1, "Invalid validation score or threshold")
@@ -231,10 +242,11 @@ def fit(cfg: Config, seed: int, token_bank: GoTokenBank) -> EpochState:
                          "candidate_order_sha256": order_hash, _SELECTION: score,
                          "validation_best_threshold": threshold},)
             state = EpochState(epoch, step, _SELECTION, *best, 0 if improved else state.patience_count + 1, history)
+            cost = validation.summary["cost"]
             logger.log_evaluation(split="validation", step=step, metrics=validation.metrics,
                                   elapsed_seconds=perf_counter() - started, n_proteins=len(validation.protein_ids),
-                                  peak_gpu_bytes=validation.summary["cost"]["peak_gpu_memory_bytes"],
-                                  epoch=epoch, selection=state)
+                                  peak_gpu_bytes=cost["peak_gpu_memory_bytes"], epoch=epoch, selection=state,
+                                  validation_cost={**cost, "setup_seconds": cost["setup_seconds"] + prepare_seconds})
             with _exclusive(group_dir):
                 path, pairing = _paired_record(context, initial, history)
                 save_epoch(context, state, **training)

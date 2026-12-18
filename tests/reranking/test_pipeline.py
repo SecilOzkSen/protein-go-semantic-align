@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, perf_counter
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -23,9 +23,11 @@ import yaml
 from src.reranking import candidates, go_tokens, protocol, windows
 from src.reranking.checkpoints import _load, prepare_checkpoint_run, window_reference_path
 from src.reranking.compare import compare_runs
-from src.reranking.config import load_config
+from src.reranking.config import load_config, resolve_variant
 from src.reranking.dataset import CandidateDataset
-from src.reranking.evaluate import check_window_reference, open_cached_token_bank
+from src.reranking.evaluate import (check_window_reference, evaluate_variant, open_cached_token_bank,
+                                    prepare_validation_dataset)
+from src.reranking.model import WindowReranker
 from src.reranking.tracking import RunLogger
 
 
@@ -133,7 +135,8 @@ def _write_yaml(root, paths, hashes, residue_digest):
     config["model"] = {"hidden_dim": 4, "dropout": 0.0}
     config["optimizer"].update(epochs=1, patience=1, batch_size=2)
     config["runtime"].update(device="cpu", scorer_batch_size=2, scorer_autocast="disabled",
-                             scorer_torch_version=str(torch.__version__), candidate_chunk_size=3, training_autocast="disabled")
+                             scorer_torch_version=str(torch.__version__), candidate_chunk_size=3, training_autocast="disabled",
+                             reuse_validation_dataset=True)
     config["bootstrap"].update(repeats=8)
     config["log"] = {"mode": "disabled", "every_steps": 1}
     config["output"] = {"directory": "${MF21_OUTPUT_ROOT}", "run_id": RUN_ID}
@@ -414,7 +417,43 @@ class PipelineTests(unittest.TestCase):
                     altered = {**context.fingerprints, "windows": {**context.fingerprints["windows"], field: value}}
                     with self.assertRaisesRegex(ValueError, "identity differs in.*fingerprints"):
                         _load(run / "last.pt", replace(context, fingerprints=altered))
+                self._check_validation_reuse(selected, bank)
                 print(f"[WIN01 FIXTURE PASS] {variant}/{SEED} K=4 steps={reference['global_step']} "
                       f"RA replay max_abs_diff={reference['ra_replay']['max_absolute_logit_difference']} "
                       f"coverage={stats}", flush=True)
             self.assertEqual(before, {path: (protocol._digest(path), path.stat().st_mtime_ns) for path in before})
+
+    def _check_validation_reuse(self, cfg, bank):
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(SEED)
+            model = WindowReranker(4, 4, resolve_variant(cfg, cfg.variant))
+            initial_rng = torch.get_rng_state()
+            retained = prepare_validation_dataset(cfg, bank, 4)
+            kwargs = {"model": model, "seed": SEED, "token_bank": bank, "save": False}
+            evaluate_variant(cfg, "validation", validation_dataset=retained, **kwargs)
+            with patch.object(candidates, "_part_hashes", wraps=candidates._part_hashes) as audits:
+                started = perf_counter()
+                fresh = evaluate_variant(cfg, "validation", **kwargs)[cfg.variant]
+                fresh_seconds = perf_counter() - started
+                before = audits.call_count
+                started = perf_counter()
+                reuse = evaluate_variant(cfg, "validation", validation_dataset=retained, **kwargs)[cfg.variant]
+                retained_seconds = perf_counter() - started
+                after = audits.call_count - before
+            self.assertLess(after, before)
+            self.assertIsNotNone(retained.dataset._store)
+            self.assertTrue(model.training)
+            torch.testing.assert_close(torch.get_rng_state(), initial_rng, atol=0, rtol=0)
+            np.testing.assert_array_equal(fresh.scores, reuse.scores)
+            np.testing.assert_array_equal(fresh.labels, reuse.labels)
+            np.testing.assert_array_equal(fresh.candidate_columns, reuse.candidate_columns)
+            np.testing.assert_equal(fresh.metrics, reuse.metrics)
+            self.assertEqual(fresh.summary["identity"], reuse.summary["identity"])
+            modified = next(path for path in retained.sources if path.name == "windows.npz")
+            info = modified.stat()
+            os.utime(modified, ns=(info.st_atime_ns, info.st_mtime_ns + 10000))
+            with self.assertRaisesRegex(ValueError, "window plan or ESM residue store changed"):
+                retained.verify(cfg, bank)
+            print(f"[WIN03 FIXTURE PASS] {cfg.variant}: shard audits {before} -> {after}; exact logits and metrics; "
+                  f"one warm CPU validation {fresh_seconds:.4f}s -> {retained_seconds:.4f}s",
+                  flush=True)

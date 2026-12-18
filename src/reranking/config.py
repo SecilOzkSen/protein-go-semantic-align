@@ -117,6 +117,7 @@ class Runtime:
     scorer_torch_version: str
     candidate_chunk_size: int
     training_autocast: Optional[Literal["disabled", "bfloat16"]] = None
+    reuse_validation_dataset: bool = False
 
 
 @dataclass(frozen=True)
@@ -260,7 +261,7 @@ def _decode(value: Any, kind: Any, location: str, base: Path) -> Any:
         if "${" in resolved:
             raise ValueError(f"{location}: unresolved environment placeholder")
         return resolved
-    if kind is int and type(value) is int:
+    if kind in (int, bool) and type(value) is kind:
         return value
     if kind is float and type(value) in (int, float) and math.isfinite(value):
         return float(value)

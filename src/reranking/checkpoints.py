@@ -168,6 +168,11 @@ def _contract(config: dict) -> dict:
     if config.get("variant") in ("RA", "RB"):
         contract["sweep"] = {key: value for key, value in config["sweep"].items()
                              if key not in ("window_candidate_k", "selection_seed")}
+        if "runtime" in contract:
+            contract["runtime"] = {key: value for key, value in contract["runtime"].items()
+                                    if key != "reuse_validation_dataset"}
+    elif "runtime" in contract:
+        contract["runtime"] = {"reuse_validation_dataset": False, **contract["runtime"]}
     return contract
 
 

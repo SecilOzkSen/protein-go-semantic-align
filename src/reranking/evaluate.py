@@ -17,12 +17,13 @@ import numpy as np
 from src.mzsgo_fa_benchmark import evaluate_mzsgo_generic
 from src.reranking import metrics
 from src.reranking.baseline import _validation_inputs
-from src.reranking.candidates import _cache_path, _exclusive, _json_bytes, _top_columns, _write_json, load_budget_lock
+from src.reranking.candidates import (_cache_path, _exclusive, _json_bytes, _store_inventory, _top_columns,
+                                     _window_cache_spec, _write_json, load_budget_lock)
 from src.reranking.config import LEARNED_VARIANTS, WINDOW_VARIANTS, Config, load_config, resolve_variant, window_policy
 from src.reranking.protocol import Protocol, _digest, _require, _read_json, build_protocol
 
 if TYPE_CHECKING:
-    from src.reranking.dataset import CandidateBatch
+    from src.reranking.dataset import CandidateBatch, CandidateDataset
     from src.reranking.device_batches import DeviceTokenBank
     from src.reranking.go_tokens import GoTokenBank
     from src.reranking.model import WindowReranker
@@ -43,6 +44,49 @@ class Evaluation:
     labels: np.ndarray
     scores: np.ndarray
     candidate_columns: np.ndarray | None
+
+
+def _file_stamps(paths: tuple[Path, ...]) -> tuple[tuple[int, ...], ...]:
+    stamps = []
+    for path in paths:
+        state = path.stat()
+        stamps.append((state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns))
+    return tuple(stamps)
+
+
+@dataclass(frozen=True)
+class ValidationDataset:
+    """Process-local candidate rows and ESM index for successive validation epochs."""
+
+    cfg: Config
+    token_bank: GoTokenBank
+    dataset: CandidateDataset
+    sources: tuple[Path, ...]
+    stamps: tuple[tuple[int, ...], ...]
+
+    def verify(self, cfg: Config, token_bank: GoTokenBank) -> None:
+        _require(cfg == self.cfg and token_bank is self.token_bank, "Retained validation inputs belong to another run")
+        _require(_file_stamps(self.sources) == self.stamps, "Validation window plan or ESM residue store changed")
+
+
+def prepare_validation_dataset(cfg: Config, token_bank: GoTokenBank, k: int) -> ValidationDataset:
+    """Retain only authenticated inputs; the budget and protocol are re-audited each evaluation."""
+    from src.reranking.dataset import CandidateDataset
+
+    esm_files, _ = _store_inventory(cfg)
+    sources = [cfg.paths.residue_store, *esm_files]
+    if cfg.variant in WINDOW_VARIANTS:
+        directory, _ = _window_cache_spec(cfg, "validation", k)
+        parts = sorted(directory.glob("part-*"))
+        sources += [directory, directory / "manifest.json", directory / "complete.json", *parts]
+        sources += [part / name for part in parts for name in ("shard.json", "windows.npz")]
+    paths = tuple(sources)
+    stamps = _file_stamps(paths)
+    dataset = CandidateDataset(cfg, "validation", token_bank)
+    _require(dataset.k == k, "Retained validation dataset uses a different K")
+    prepared = ValidationDataset(cfg, token_bank, dataset, paths, stamps)
+    prepared.verify(cfg, token_bank)
+    return prepared
 
 
 def _full_labels(protocol: Protocol) -> np.ndarray:
@@ -137,13 +181,19 @@ def _score_batch(
     return values.reshape(expected_ids.shape)
 
 
-def _reranked(cfg, protocol, labels, k, lock_sha, token_bank, model, general_raw, device_tokens):
+def _reranked(cfg, protocol, labels, k, lock_sha, token_bank, model, general_raw, device_tokens,
+              validation_dataset: ValidationDataset | None = None):
     import torch
     from src.reranking.dataset import CandidateDataset, collate
     from src.reranking.device_batches import stage_cuda_tokens
 
     setup_start = perf_counter()
-    dataset = CandidateDataset(cfg, protocol.split, token_bank)
+    if validation_dataset is None:
+        dataset = CandidateDataset(cfg, protocol.split, token_bank)
+    else:
+        _require(protocol.split == "validation", "Retained datasets are validation-only")
+        validation_dataset.verify(cfg, token_bank)
+        dataset = validation_dataset.dataset
     _require(len(dataset) == len(labels) and dataset.k == k and dataset.budget_sha256 == lock_sha,
              "Candidate dataset differs from the audited cohort or budget lock")
     device = torch.device(cfg.runtime.device)
@@ -197,6 +247,8 @@ def _reranked(cfg, protocol, labels, k, lock_sha, token_bank, model, general_raw
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
+        if validation_dataset is not None:
+            validation_dataset.verify(cfg, token_bank)
         return logits, columns, start - setup_start, perf_counter() - start, peak, dataset.window_selection
     finally:
         model.train(was_training)
@@ -288,6 +340,7 @@ def evaluate_variant(
     cfg: Config, split: EvalSplit, *, seed: int | None = None, token_bank: GoTokenBank | None = None,
     model: WindowReranker | None = None, save: bool = True,
     device_tokens: DeviceTokenBank | None = None,
+    validation_dataset: ValidationDataset | None = None,
 ) -> dict[str, Evaluation]:
     """Evaluate R0-full/R0@K or the selected learned variant.
 
@@ -298,6 +351,8 @@ def evaluate_variant(
     _require(cfg.variant not in WINDOW_VARIANTS or split == "validation", "Window experiments are validation-only")
     _require(model is None or (split == "validation" and cfg.variant in LEARNED_VARIANTS),
              "A live reranker can only be evaluated on validation")
+    _require(validation_dataset is None or (model is not None and split == "validation" and not save),
+             "Retained inputs are only for in-process validation")
     if cfg.variant == "R0":
         _require(token_bank is None and device_tokens is None, "R0 reads archived RAW scores without a token bank")
         cfg = replace(cfg, tokens=None)
@@ -398,7 +453,7 @@ def evaluate_variant(
         setup = perf_counter() - start
         logits, columns, dataset_setup, seconds, peak, window_selection = _reranked(
             cfg, protocol, labels, k, lock_sha, token_bank, model, archive["scores"] if archive is not None else None,
-            device_tokens,
+            device_tokens, validation_dataset,
         )
         cost = {"setup_seconds": setup + dataset_setup, "reranker_seconds": seconds, "peak_gpu_memory_bytes": peak,
                 "shared_extraction_included": False}

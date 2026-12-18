@@ -216,6 +216,9 @@ class RunLogger:
         if track or console:
             values = {"bce": _number(bce, "bce"), "learning_rate": _number(lr, "lr"),
                       **_cost(elapsed_seconds, n_proteins, peak_gpu_bytes)}
+            if elapsed_seconds > 0:
+                values["proteins_per_second"] = n_proteins / elapsed_seconds
+                values["protein_go_pairs_per_second"] = n_proteins * self.identity["k"] / elapsed_seconds
             if track:
                 self._record("train", step, values)
             if console:
@@ -229,6 +232,7 @@ class RunLogger:
         self, *, split: str, step: int, metrics: Mapping, elapsed_seconds: float, n_proteins: int,
         peak_gpu_bytes: int | None = None, epoch: int | None = None, scope: str = "top_k",
         selection: EpochState | None = None,
+        validation_cost: Mapping | None = None,
     ) -> None:
         """Record MF07 metrics while keeping validation selection away from General."""
         _require(split in ("validation", "general") and scope in ("top_k", "full")
@@ -260,6 +264,12 @@ class RunLogger:
         if selection is not None:
             row["selection_epoch"] = selection.best_epoch
         row.update(_cost(elapsed_seconds, n_proteins, peak_gpu_bytes))
+        if validation_cost is not None:
+            _require(split == "validation", "Validation timings require the validation split")
+            row.update({key: _number(validation_cost[key], key)
+                        for key in ("setup_seconds", "reranker_seconds", "metrics_seconds")})
+        if elapsed_seconds > 0:
+            row["proteins_per_second"] = n_proteins / elapsed_seconds
         self._record(split, step, row, scope=scope)
         if split == "validation" and epoch is not None:
             console_metrics = {key: value for key, value in row.items() if key != "epoch"}
