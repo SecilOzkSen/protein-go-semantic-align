@@ -8,12 +8,18 @@ from unittest.mock import patch
 
 import torch
 
-from src.reranking.checkpoints import CheckpointRun, EpochState, restore_training, save_epoch
+from src.reranking.checkpoints import CheckpointRun, EpochState, _contract, restore_training, save_epoch
 from src.reranking.config import Model, ResolvedVariant, Run
 from src.reranking.model import WindowReranker
 
 
 class CheckpointIdentityTests(unittest.TestCase):
+    def test_console_cadence_preserves_existing_checkpoint_contract(self):
+        legacy = {"log": {"mode": "disabled", "every_steps": 25}}
+        updated = {"log": {**legacy["log"], "console_every_steps": 500}}
+        self.assertEqual(_contract(legacy), _contract(updated))
+        self.assertNotEqual(_contract(legacy), _contract({"log": {**updated["log"], "every_steps": 1}}))
+
     def test_restore_rejects_a_checkpoint_with_the_wrong_run_identity(self):
         with TemporaryDirectory(prefix="mf13-synthetic-") as temporary, torch.random.fork_rng(devices=[]), \
                 patch.object(torch.cuda, "is_available", return_value=False):

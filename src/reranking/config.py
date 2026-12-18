@@ -137,6 +137,7 @@ class Bootstrap:
 class Log:
     every_steps: int
     mode: Literal["offline", "disabled"]
+    console_every_steps: int = 500
 
 
 @dataclass(frozen=True)
@@ -272,7 +273,7 @@ def _validate(cfg: Config) -> None:
     if cfg.runtime.device == "cpu" and "bfloat16" in (cfg.runtime.scorer_autocast, cfg.runtime.training_autocast):
         raise ValueError("The frozen scorer does not use CUDA bfloat16 autocast on CPU")
     if (min(cfg.runtime.scorer_batch_size, cfg.runtime.candidate_chunk_size,
-            cfg.checks.replay_pairs, cfg.log.every_steps) < 1 or cfg.checks.raw_atol <= 0):
+            cfg.checks.replay_pairs, cfg.log.every_steps, cfg.log.console_every_steps) < 1 or cfg.checks.raw_atol <= 0):
         raise ValueError("Batch size, candidate chunk, replay pairs, log interval and RAW tolerance must be positive")
     if not all(0 < value <= 1 for value in (cfg.decision.minimum_validation_recall,
                                             cfg.decision.minimum_oracle_fmax_gap,

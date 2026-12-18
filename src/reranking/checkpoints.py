@@ -147,8 +147,11 @@ def _state(value: dict) -> EpochState:
 
 
 def _contract(config: dict) -> dict:
-    # Setting a YAML resume path must not change the training contract.
-    return {key: value for key, value in config.items() if key != "resume"}
+    # Resume paths and console cadence are independent of the recorded training contract.
+    contract = {key: value for key, value in config.items() if key != "resume"}
+    if "log" in contract:
+        contract["log"] = {key: value for key, value in contract["log"].items() if key != "console_every_steps"}
+    return contract
 
 
 def _load(path: Path, context: CheckpointRun) -> tuple[dict, EpochState]:

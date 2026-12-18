@@ -99,6 +99,7 @@ bootstrap:
 log:
   mode: offline
   every_steps: 25
+  console_every_steps: 500
 
 # Derived directories are directory/run_id/variant/seed_<seed>.
 output:

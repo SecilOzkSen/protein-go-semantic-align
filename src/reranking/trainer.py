@@ -196,6 +196,7 @@ def fit(cfg: Config, seed: int, token_bank: GoTokenBank) -> EpochState:
             step, train_bce, order_hash = _train_epoch(cfg, model, optimizer, dataset, token_bank, sampler,
                                                       logger, step, device_tokens)
             optimizer.zero_grad(set_to_none=True)
+            logger.log_validation_start(step=step, epoch=epoch)
             started = perf_counter()
             validation = evaluate_variant(cfg, "validation", seed=seed, token_bank=token_bank,
                                           model=model, save=False, device_tokens=device_tokens)[cfg.variant]

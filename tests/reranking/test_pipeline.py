@@ -1,6 +1,9 @@
 """Exercise the real MF CLI with explicitly synthetic, offline CPU inputs."""
 
+from contextlib import redirect_stdout
+from dataclasses import replace
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -17,6 +20,7 @@ import yaml
 
 from src.reranking import candidates, go_tokens, protocol
 from src.reranking.config import load_config
+from src.reranking.tracking import RunLogger
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -189,6 +193,27 @@ def _write_token_bank(cfg, run, hub):
 
 
 class PipelineTests(unittest.TestCase):
+    def test_training_console_uses_a_separate_500_step_interval(self):
+        with TemporaryDirectory(prefix="mf-logging-") as temporary:
+            root = Path(temporary)
+            paths, hashes, _ = _write_sources(root)
+            yaml_path = _write_yaml(root, paths, hashes, "a" * 64)
+            with patch.dict(os.environ, MF21_TOKEN_ROOT=str(root / "tokens"), MF21_OUTPUT_ROOT=str(root / "runs")):
+                cfg = load_config(yaml_path, variant="RA")
+            cfg = replace(cfg, log=replace(cfg.log, every_steps=25))
+            stdout = StringIO()
+            with RunLogger(cfg, SEED, k=4) as logger, redirect_stdout(stdout):
+                for step in (25, 499, 500, 501, 1000):
+                    logger.log_train(step=step, bce=.125, lr=.001, elapsed_seconds=.4, n_proteins=2)
+
+            lines = stdout.getvalue().splitlines()
+            self.assertEqual(len(lines), 2)
+            for step, line in zip((500, 1000), lines):
+                self.assertTrue(line.startswith(f"[MF TRAIN] RA/{SEED} step={step} K=4 "))
+                self.assertEqual(json.loads(line[line.index("{"):])["bce"], .125)
+            events = (logger.directory / "metrics.jsonl").read_text().splitlines()
+            self.assertEqual([json.loads(line)["trainer_step"] for line in events], [25, 500, 1000])
+
     def _cli(self, config, variant, env):
         command = [sys.executable, "-B", "-u", "-m", "src.reranking.main", "--config", str(config),
                    "--stage", "validation", "--variant", variant]
@@ -280,6 +305,17 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(summary["identity"]["reranker_checkpoint_sha256"], protocol._digest(directory / "best.pt"))
                 self.assertEqual(summary["identity"]["candidate_cache_id"], budget["candidate_cache_id"])
                 self.assertEqual(summary["identity"]["protein_order_sha256"], protocol._order_digest(VALIDATION))
+                begin = f"[MF VALIDATION START] {name}/{SEED} step=2 K=4 epoch=1"
+                result = f"[MF VALIDATION RESULT] {name}/{SEED} step=2 K=4 epoch=1 "
+                self.assertLess(all_log.index(begin), all_log.index(result))
+                payload = json.loads(next(line.removeprefix(result) for line in all_log.splitlines()
+                                          if line.startswith(result)))
+                for key, value in summary["metrics"].items():
+                    if key.startswith("benchmark_") or key == "candidate_coverage_recall":
+                        self.assertEqual(payload[key], value, key)
+                self.assertEqual(payload["benchmark_oracle_f_at_k"], summary["metrics"]["retrieval"]["4"]["benchmark_oracle_f_at_k"])
+                self.assertEqual(payload["train_bce"], state["progress"]["history"][0]["train_bce"])
+                self.assertEqual(payload["selection_epoch"], 1)
             left, right = learned
             self.assertEqual(left["identity"]["fingerprints"], right["identity"]["fingerprints"])
             self.assertTrue(any(not torch.equal(left["model"][key], right["model"][key]) for key in left["model"]))

@@ -109,6 +109,7 @@ class RunLogger:
         self._history = self.directory / "metrics.jsonl"
         self._summary = self.directory / "summary.json"
         self._every_steps = cfg.log.every_steps
+        self._console_every_steps = cfg.log.console_every_steps
         self._generators = dict(generators or {})
         self._wandb = None
         self._closed = False
@@ -196,14 +197,33 @@ class RunLogger:
                                                            if value is not None}}, commit=True)
                 self._wandb.summary["last_trainer_step"] = step
 
+    def _console(self, event: str, step: int, *, epoch: int | None = None, metrics: dict | None = None) -> None:
+        message = (f"[MF {event}] {self.identity['variant']}/{self.identity['seed']} "
+                   f"step={step} K={self.identity['k']}")
+        if epoch is not None:
+            message += f" epoch={epoch + 1}"
+        if metrics is not None:
+            message += f" {_json_bytes(metrics).decode('utf-8')}"
+        print(message, flush=True)
+
     def log_train(self, *, step: int, bce: float, lr: float, elapsed_seconds: float,
                   n_proteins: int, peak_gpu_bytes: int | None = None) -> None:
-        """Record a measured optimizer step at the configured training interval."""
+        """Report optimizer steps at the configured tracking and console intervals."""
         _require(self.identity["variant"] != "R0", "R0 has no training BCE or learning rate")
         _require(type(step) is int and step > 0 and step >= self._last_step, "Invalid optimizer step for logging")
-        if step % self._every_steps == 0:
-            self._record("train", step, {"bce": _number(bce, "bce"), "learning_rate": _number(lr, "lr"),
-                                         **_cost(elapsed_seconds, n_proteins, peak_gpu_bytes)})
+        track = step % self._every_steps == 0
+        console = step % self._console_every_steps == 0
+        if track or console:
+            values = {"bce": _number(bce, "bce"), "learning_rate": _number(lr, "lr"),
+                      **_cost(elapsed_seconds, n_proteins, peak_gpu_bytes)}
+            if track:
+                self._record("train", step, values)
+            if console:
+                self._console("TRAIN", step, metrics=values)
+
+    def log_validation_start(self, *, step: int, epoch: int) -> None:
+        """Announce epoch validation before scoring starts."""
+        self._console("VALIDATION START", step, epoch=epoch)
 
     def log_evaluation(
         self, *, split: str, step: int, metrics: Mapping, elapsed_seconds: float, n_proteins: int,
@@ -239,7 +259,18 @@ class RunLogger:
             row["epoch"] = epoch
         if selection is not None:
             row["selection_epoch"] = selection.best_epoch
-        self._record(split, step, {**row, **_cost(elapsed_seconds, n_proteins, peak_gpu_bytes)}, scope=scope)
+        row.update(_cost(elapsed_seconds, n_proteins, peak_gpu_bytes))
+        self._record(split, step, row, scope=scope)
+        if split == "validation" and epoch is not None:
+            console_metrics = {key: value for key, value in row.items() if key != "epoch"}
+            console_metrics.update({key: value for key, value in metrics.items()
+                                    if key.startswith("benchmark_") or key == "candidate_coverage_recall"})
+            console_metrics.update({key: value for key, value in retrieval.items() if key.startswith("benchmark_")})
+            if selection is not None:
+                console_metrics.update(selection_epoch=selection.best_epoch + 1, patience_count=selection.patience_count)
+                if selection.history and "train_bce" in selection.history[-1]:
+                    console_metrics["train_bce"] = selection.history[-1]["train_bce"]
+            self._console("VALIDATION RESULT", step, epoch=epoch, metrics=console_metrics)
 
     def log_extraction(self, *, cache: str, elapsed_seconds: float, n_items: int,
                        peak_gpu_bytes: int | None = None, split: str | None = None) -> None:
