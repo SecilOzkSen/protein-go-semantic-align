@@ -14,9 +14,13 @@ from typing import Any, Literal, Optional, Union, get_args, get_origin, get_type
 import yaml
 
 
-Variant = Literal["R0", "RA", "RB"]
+Variant = Literal["R0", "RA", "RB", "RRan", "RA-K3"]
 Pooling = Literal["bypass", "mean", "attention"]
-_POOLING: dict[Variant, Pooling] = {"R0": "bypass", "RA": "mean", "RB": "attention"}
+ORIGINAL_VARIANTS = ("R0", "RA", "RB")
+WINDOW_VARIANTS = ("RRan", "RA-K3")
+LEARNED_VARIANTS = (*ORIGINAL_VARIANTS[1:], *WINDOW_VARIANTS)
+_POOLING: dict[Variant, Pooling] = {"R0": "bypass", "RB": "attention",
+                                   **dict.fromkeys(("RA", *WINDOW_VARIANTS), "mean")}
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,8 @@ class Retrieval:
 class Sweep:
     ks: tuple[int, ...]
     seeds: tuple[int, ...]
+    window_candidate_k: int = 200
+    selection_seed: int = 42
 
     @property
     def screening_seed(self) -> int:
@@ -149,7 +155,7 @@ class Output:
 @dataclass(frozen=True)
 class Resume:
     checkpoint: Path
-    variant: Literal["RA", "RB"]
+    variant: Literal["RA", "RB", "RRan", "RA-K3"]
     seed: int
     run_id: str
 
@@ -194,6 +200,16 @@ class ResolvedVariant:
     tokens: Optional[Tokens]
     bce: Optional[BCE]
     optimizer: Optional[Optimizer]
+
+
+def window_policy(cfg: Config) -> dict:
+    """Describe the readout and the independently seeded window selection."""
+    random = cfg.variant == "RRan"
+    count = 3 if cfg.variant == "RA-K3" else 1
+    return {"policy": "score_blind_length_matched" if random else "go_responsibility",
+            "windows_per_candidate": count,
+            "selection_seed": cfg.sweep.selection_seed if cfg.variant in WINDOW_VARIANTS else None,
+            "pooling": "equal_projected_window_means_overlap_retained_v1" if count > 1 else "single_window_v1"}
 
 
 class _StrictLoader(yaml.SafeLoader):
@@ -268,6 +284,8 @@ def _validate(cfg: Config) -> None:
         raise ValueError(f"sweep.ks must be strictly increasing, unique and within both GO universes (1..{max_k})")
     if not cfg.sweep.seeds or len(set(cfg.sweep.seeds)) != len(cfg.sweep.seeds) or min(cfg.sweep.seeds) < 0:
         raise ValueError("sweep.seeds must contain distinct nonnegative integers")
+    if cfg.sweep.window_candidate_k < 1 or cfg.sweep.selection_seed < 0:
+        raise ValueError("Window experiment budget must be positive and selection seed nonnegative")
     if not re.fullmatch(r"cpu|cuda(?::[0-9]+)?", cfg.runtime.device):
         raise ValueError("runtime.device must identify CPU or CUDA")
     if cfg.runtime.device == "cpu" and "bfloat16" in (cfg.runtime.scorer_autocast, cfg.runtime.training_autocast):
@@ -328,6 +346,8 @@ def resolve_variant(cfg: Config, variant: Variant) -> ResolvedVariant:
                    or resume.run_id != cfg.output.run_id or resume.checkpoint == cfg.checkpoint.path):
         raise ValueError("Resume must identify the same learned variant, configured seed and run ID with a reranker checkpoint")
     learned = variant != "R0"
+    if variant in WINDOW_VARIANTS and cfg.sweep.window_candidate_k not in cfg.sweep.ks:
+        raise ValueError("sweep.window_candidate_k must be one of the shared GO budgets")
     if learned and any(value is None for value in (cfg.model, cfg.tokens, cfg.bce, cfg.optimizer,
                                                    cfg.runtime.training_autocast)):
         raise ValueError(f"{variant} requires shared model, tokens, BCE, optimizer and training precision")

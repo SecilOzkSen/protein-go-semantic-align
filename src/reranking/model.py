@@ -18,8 +18,8 @@ class WindowReranker(nn.Module):
 
     def __init__(self, residue_dim: int, go_dim: int, run: ResolvedVariant) -> None:
         super().__init__()
-        if run.variant not in ("RA", "RB") or run.model is None or run.pooling not in ("mean", "attention"):
-            raise ValueError("WindowReranker requires a resolved RA or RB variant")
+        if run.model is None or run.pooling not in ("mean", "attention"):
+            raise ValueError("WindowReranker requires a learned variant")
         if min(residue_dim, go_dim) < 1:
             raise ValueError("Residue and GO token dimensions must be positive")
 
@@ -39,16 +39,18 @@ class WindowReranker(nn.Module):
         residue, go = inputs.residue, inputs.go_tokens
         window_mask, token_mask = inputs.residue_mask, inputs.go_token_mask
         present, raw = inputs.segment_present, inputs.raw_scores
-        if (residue.ndim != 3 or go.ndim != 4 or residue.shape[0] == 0 or go.shape[2] == 0
+        multi = residue.ndim == 4
+        if (residue.ndim not in (3, 4) or (multi and self.pooling != "mean")
+                or go.ndim != 4 or residue.shape[0] == 0 or go.shape[2] == 0
                 or go.shape[:2] != (residue.shape[0], 2) or raw.shape != (residue.shape[0],)
                 or residue.shape[-1] != self.residue_projection.in_features
                 or go.shape[-1] != self.go_projection.in_features):
-            raise ValueError("Expected aligned residue [N,W,Dp], GO [N,2,L,Dg], and RAW [N] tensors")
-        if (window_mask.shape != residue.shape[:2] or token_mask.shape != go.shape[:3]
+            raise ValueError("Expected aligned residue windows, GO [N,2,L,Dg], and RAW [N] tensors")
+        if (window_mask.shape != residue.shape[:-1] or token_mask.shape != go.shape[:3]
                 or present.shape != go.shape[:2]
                 or any(mask.dtype != torch.bool for mask in (window_mask, token_mask, present))):
             raise ValueError("Expected aligned boolean residue, GO token, and segment masks")
-        if not window_mask_checked and not bool(window_mask.any(dim=1).all()):
+        if not window_mask_checked and not bool(window_mask.flatten(1).any(dim=1).all()):
             raise ValueError("Every candidate window must contain at least one valid residue")
 
         token_mask = token_mask & present.unsqueeze(-1)
@@ -64,7 +66,10 @@ class WindowReranker(nn.Module):
         with torch.autocast(device_type=h.device.type, enabled=False):
             values = h.to(read_dtype)
             if self.pooling == "mean":
-                context = values.sum(dim=1) / window_mask.sum(dim=1, keepdim=True)
+                lengths = window_mask.sum(dim=-1, keepdim=True)
+                context = values.sum(dim=-2) / lengths.clamp_min(1)
+                if multi:
+                    context = context.sum(dim=1) / (lengths > 0).sum(dim=1)
                 context = context.unsqueeze(1).expand_as(queries)
             else:
                 scores = torch.bmm(queries.to(read_dtype), values.transpose(1, 2)) / math.sqrt(h.shape[-1])

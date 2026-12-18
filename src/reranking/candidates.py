@@ -16,7 +16,7 @@ from typing import Iterator, Mapping
 
 import numpy as np
 
-from src.reranking.config import Config, resolve_variant
+from src.reranking.config import WINDOW_VARIANTS, Config, resolve_variant, window_policy
 from src.reranking.protocol import Protocol, SplitName, _digest, _order_digest, _read_json, _require, build_protocol
 
 
@@ -399,3 +399,173 @@ def load_candidates(
     paths = _complete_parts(directory, manifest)
     for path, pids in zip(paths, plan):
         yield _read_part(path, protocol, pids, stored_k, requested, include_targets, verify_hashes=False)
+
+
+def _window_cache_spec(cfg: Config, split: SplitName, k: int) -> tuple[Path, dict]:
+    from src.reranking.windows import random_starts, ranked_starts, replay_ranked_windows, valid_grid
+
+    _require(cfg.variant in WINDOW_VARIANTS and split in ("train", "validation")
+             and k == cfg.sweep.window_candidate_k, "Window experiments require their locked development GO budget")
+    base = _cache_path(cfg, split)
+    source = _read_json(base / "manifest.json")["identity"]
+    policy = window_policy(cfg)
+    identity = {"format": "mf-window-starts-v1", "split": split, "k": k, **policy,
+                "numpy": np.__version__,
+                "candidate_cache_id": _cache_id(cfg), "candidate_manifest_sha256": _digest(base / "manifest.json"),
+                "candidate_complete_sha256": _digest(base / "complete.json"),
+                "batch_plan_sha256": source["batch_plan_sha256"], "grid": source["scorer_window"],
+                "scorer_selection_sha256": source["selection_source_sha256"],
+                "selector_sha256": hashlib.sha256("\n".join(map(inspect.getsource, (
+                    valid_grid, random_starts, ranked_starts, replay_ranked_windows))).encode()).hexdigest()}
+    cache_id = hashlib.sha256(_json_bytes(identity)).hexdigest()
+    return base.parent / "window_plans" / split / cache_id, identity
+
+
+def _check_window_part(starts: np.ndarray, lengths: np.ndarray, shard: CandidateShard, identity: dict) -> dict:
+    from src.reranking.windows import random_starts, valid_grid
+
+    count = identity["windows_per_candidate"]
+    grid = identity["grid"]
+    width, stride = grid["window_length"], grid["window_stride"]
+    top = shard.candidates["starts"]
+    top_lengths = shard.candidates["valid_lengths"]
+    padded = shard.padded_batch_length
+    _require(starts.shape == (*top.shape, count) and starts.dtype == np.int32
+             and lengths.shape == (len(top),) and lengths.dtype == np.int32, "Invalid derived window shard arrays")
+    stats = {"n_proteins": len(top), "n_candidate_pairs": top.size, "n_unique_residues_sum": 0,
+             "sum_unique_residue_fraction": 0.0, "n_one_window": 0, "n_two_windows": 0, "n_three_windows": 0}
+    random = identity["policy"] == "score_blind_length_matched"
+    if random:
+        stats.update(n_single_option=0, n_same_as_ra=0)
+    for row, (pid, length) in enumerate(zip(shard.protein_ids, lengths)):
+        valid = valid_grid(padded, int(length), width, stride)
+        picked = starts[row]
+        _require(np.isin(top[row], valid).all() and np.array_equal(top_lengths[row], np.minimum(width, length - top[row])),
+                 f"Invalid original Top1 mask or grid for {pid}")
+        if random:
+            expected, options = random_starts(pid, identity["split"], identity["selection_seed"], padded,
+                                             int(length), width, stride, top_lengths[row])
+            _require(np.array_equal(picked[:, 0], expected), f"Invalid length-matched selection for {pid}")
+            stats["n_single_option"] += int((options == 1).sum())
+            stats["n_same_as_ra"] += int((expected == top[row]).sum())
+        else:
+            used = min(count, len(valid))
+            active = picked[:, :used]
+            _require(np.array_equal(active[:, 0], top[row]) and np.isin(active, valid).all()
+                     and (np.diff(np.sort(active, axis=1), axis=1) > 0).all()
+                     and (picked[:, used:] == -1).all(), f"Invalid ranked window prefix for {pid}")
+        used = 1 if random else min(count, len(valid))
+        stats[("n_one_window", "n_two_windows", "n_three_windows")[used - 1]] += top.shape[1]
+        ordered = np.sort(picked[:, :used], axis=1)
+        ends = np.minimum(ordered + width, length)
+        preceding = np.column_stack((np.zeros(len(ordered), dtype=ordered.dtype), ends[:, :-1]))
+        union = int((ends - np.maximum(ordered, preceding)).sum())
+        stats["n_unique_residues_sum"] += union
+        stats["sum_unique_residue_fraction"] += union / int(length)
+    return stats
+
+
+def _read_window_part(path: Path) -> tuple[np.ndarray, np.ndarray, dict]:
+    record = _read_json(path / "shard.json")
+    _require(_digest(path / "windows.npz") == record["payload_sha256"], f"Derived window payload changed: {path}")
+    with np.load(path / "windows.npz", allow_pickle=False) as payload:
+        _require(set(payload.files) == {"starts", "lengths"}, f"Invalid derived window fields: {path}")
+        return payload["starts"], payload["lengths"], record
+
+
+def window_cache_record(cfg: Config, split: SplitName, k: int) -> tuple[Path, dict]:
+    """Authenticate the derived cache against the original candidate manifest and policy."""
+    directory, identity = _window_cache_spec(cfg, split, k)
+    _require((directory / "complete.json").is_file(), f"Prepare the compatible {cfg.variant} {split} window cache: {directory}")
+    manifest = directory / "manifest.json"
+    record = _read_json(directory / "complete.json")
+    _require(_read_json(manifest) == identity and record["manifest_sha256"] == _digest(manifest),
+             f"Derived window policy or manifest mismatch: {directory}")
+    n_shards = _read_json(_cache_path(cfg, split) / "manifest.json")["n_shards"]
+    parts = _part_paths(directory, n_shards)
+    _require(record["parts"] == {path.name: _digest(path / "shard.json") for path in parts},
+             f"Derived window shard descriptors changed: {directory}")
+    return directory, record
+
+
+def prepare_window_cache(cfg: Config, split: SplitName, k: int) -> Path:
+    """Persist only the derived window starts and protein mask lengths on original batches."""
+    from src.datasets.residue_store import ESMResidueStore
+    from src.reranking.retriever import load_frozen
+    from src.reranking.windows import random_starts, replay_ranked_windows
+    from src.training.collate import ContrastiveEmbCollator
+
+    directory, identity = _window_cache_spec(cfg, split, k)
+    directory.mkdir(parents=True, exist_ok=True)
+    with _exclusive(directory):
+        manifest = directory / "manifest.json"
+        if manifest.exists():
+            _require(_read_json(manifest) == identity, f"Incompatible derived cache: {directory}")
+        else:
+            _require(not list(directory.glob("part-*")), "Derived shards require a manifest")
+            _atomic_json(manifest, identity)
+        if (directory / "complete.json").exists():
+            _, receipt = window_cache_record(cfg, split, k)
+            for part in receipt["parts"]:
+                _read_window_part(directory / part)
+            return directory
+        saved = _read_json(cfg.checkpoint.run_manifest)["config"]
+        store = ESMResidueStore(str(cfg.paths.residue_store), max_len=saved["max_len"], overlap=saved["overlap"],
+                                prefer_fp16=saved["fp16"])
+        collate = ContrastiveEmbCollator()
+        retriever = None
+        totals, parts = {}, {}
+        stamps = _store_inventory(cfg)[1]
+        for i, shard in enumerate(load_candidates(cfg, split, k=k, audit_general=False)):
+            path = directory / f"part-{i:06d}"
+            existing = path.exists()
+            if existing:
+                starts, lengths, record = _read_window_part(path)
+            else:
+                residues = [store.get(pid) for pid in shard.protein_ids]
+                lengths = np.asarray([len(residue) for residue in residues], dtype=np.int32)
+                if cfg.variant == "RRan":
+                    starts = np.asarray([random_starts(pid, split, identity["selection_seed"], shard.padded_batch_length,
+                                                       int(length), saved["window_length"], saved["window_stride"], row)[0]
+                                         for pid, length, row in zip(shard.protein_ids, lengths,
+                                                                     shard.candidates["valid_lengths"])], dtype=np.int32)[..., None]
+                else:
+                    if retriever is None:
+                        retriever = load_frozen(cfg, split, audit_general=False)
+                        _require(tuple(retriever.bank.go_ids) == shard.go_order, "Ranked replay GO bank order changed")
+                    batch = collate([{"protein_id": pid, "prot_emb": residue, "pos_go_ids": [shard.go_order[0]]}
+                                     for pid, residue in zip(shard.protein_ids, residues)])
+                    _require(tuple(batch["protein_ids"]) == shard.protein_ids
+                             and batch["prot_attn_mask"].shape[1] == shard.padded_batch_length
+                             and np.array_equal(batch["prot_attn_mask"].sum(1).numpy(), lengths), "Original scorer grid changed")
+                    starts = replay_ranked_windows(retriever, batch, shard.candidates["go_ids"], shard.raw_scores,
+                                                   identity["windows_per_candidate"])
+            stats = _check_window_part(starts, lengths, shard, identity)
+            if not existing:
+                _require(_store_inventory(cfg)[1] == stamps, "ESM residue store changed during window selection")
+                with tempfile.TemporaryDirectory(prefix=".stage-", dir=directory) as temp:
+                    stage = Path(temp) / "shard"
+                    stage.mkdir()
+                    payload = stage / "windows.npz"
+                    with payload.open("wb") as handle:
+                        np.savez(handle, starts=starts, lengths=lengths)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    record = {"payload_sha256": _digest(payload), "part": i,
+                              "protein_order_sha256": _order_digest(shard.protein_ids)}
+                    _write_json(stage / "shard.json", record)
+                    stage.rename(path)
+                print(f"[WIN01] {cfg.variant} {split} {path.name}", flush=True)
+            _require(record["part"] == i and record["protein_order_sha256"] == _order_digest(shard.protein_ids),
+                     "Derived window shard order changed")
+            for key, amount in stats.items():
+                totals[key] = totals.get(key, 0) + amount
+            parts[path.name] = _digest(path / "shard.json")
+        n = totals["n_candidate_pairs"]
+        totals["mean_unique_residues"] = totals["n_unique_residues_sum"] / n
+        totals["mean_unique_residue_fraction"] = totals.pop("sum_unique_residue_fraction") / n
+        if cfg.variant == "RRan":
+            totals.update(single_option_rate=totals["n_single_option"] / n, same_as_ra_rate=totals["n_same_as_ra"] / n)
+        _require(_window_cache_spec(cfg, split, k) == (directory, identity), "Candidate cache changed during window selection")
+        _atomic_json(directory / "complete.json", {"manifest_sha256": _digest(manifest), "parts": parts, "coverage": totals})
+    return directory

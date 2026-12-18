@@ -12,8 +12,8 @@ import numpy as np
 import torch
 
 from src.ablations.b3_frequency_infonce.checkpoints import atomic_alias, atomic_torch_save, capture_rng, restore_rng
-from src.reranking.candidates import _cache_path, _complete_parts, _exclusive, _verify_store, load_budget_lock
-from src.reranking.config import Config, Run, resolve_variant
+from src.reranking.candidates import _cache_path, _complete_parts, _exclusive, _verify_store, load_budget_lock, window_cache_record
+from src.reranking.config import LEARNED_VARIANTS, WINDOW_VARIANTS, Config, Run, resolve_variant, window_policy
 from src.reranking.dataset import _token_compatible
 from src.reranking.go_tokens import GoTokenBank
 from src.reranking.model import WindowReranker
@@ -24,6 +24,12 @@ _FORMAT = "mf-window-reranker-epoch-v1"
 _LAST = "last.pt"
 _BEST = "best.pt"
 _PENDING = ".pending.pt"
+# The unchanged single-window path from 870caf3 / 2f6a799.
+_LEGACY_WINDOW_CODE = {
+    "model.py": "90225ae41caea9715f1a951065772e28abe888d6bff166602dc288a9dc8045ae",
+    "dataset.py": "13cce635aeb8614d01e8b901d501d101ca7cdb5b689cfaec331a8fdd0799c62a",
+    "device_batches.py": "872c20ba74ee3533e063256c512432eaa5625547029f939ebf42c7233f4ee044",
+}
 
 
 class Stateful(Protocol):
@@ -64,7 +70,7 @@ def prepare_checkpoint_run(cfg: Config, seed: int, token_bank: GoTokenBank) -> C
     from src.ablations.b3_frequency_infonce.data import read_protein_ids
 
     resolved = resolve_variant(cfg, cfg.variant)
-    _require(resolved.variant in ("RA", "RB"), "R0 has no learned checkpoints")
+    _require(resolved.variant in LEARNED_VARIANTS, "Expected a learned checkpoint variant")
     _require(type(seed) is int and seed in cfg.sweep.seeds, f"Seed {seed} is outside the MF sweep")
     run = next(item for item in resolved.runs if item.seed == seed)
     lock = cfg.output.directory / cfg.output.run_id / "budget_lock.json"
@@ -124,6 +130,14 @@ def prepare_checkpoint_run(cfg: Config, seed: int, token_bank: GoTokenBank) -> C
                  for name in ("model.py", "dataset.py", "device_batches.py", "loss.py", "metrics.py")},
         "runtime": {"torch": str(torch.__version__), "numpy": np.__version__, "cuda": torch.version.cuda},
     }
+    if cfg.variant in WINDOW_VARIANTS:
+        fingerprints["windows"] = window_policy(cfg)
+        reference = window_reference(cfg, seed)
+        fingerprints["window_reference"] = {"sha256": _digest(window_reference_path(cfg, seed)),
+                                             "completed_epochs": reference["completed_epochs"]}
+        for split in order:
+            path, _ = window_cache_record(cfg, split, k)
+            fingerprints["windows"][split] = {"cache_id": path.name, "complete_sha256": _digest(path / "complete.json")}
     config = json.loads(json.dumps(asdict(cfg), default=str, allow_nan=False))
     protected = (cfg.checkpoint.path, cfg.checkpoint.run_manifest, cfg.retrieval.train_bank, cfg.retrieval.general_bank)
     return CheckpointRun(run, resolved.pooling, k, config, fingerprints, protected)
@@ -151,7 +165,44 @@ def _contract(config: dict) -> dict:
     contract = {key: value for key, value in config.items() if key != "resume"}
     if "log" in contract:
         contract["log"] = {key: value for key, value in contract["log"].items() if key != "console_every_steps"}
+    if config.get("variant") in ("RA", "RB"):
+        contract["sweep"] = {key: value for key, value in config["sweep"].items()
+                             if key not in ("window_candidate_k", "selection_seed")}
     return contract
+
+
+def _legacy_window_fingerprints(current: dict) -> dict:
+    return {**current, "code": {**current["code"], **_LEGACY_WINDOW_CODE}}
+
+
+def window_reference_path(cfg: Config, seed: int) -> Path:
+    return cfg.output.directory / cfg.output.run_id / f"window_reference.seed_{seed}.json"
+
+
+def window_reference_sources(cfg: Config, seed: int) -> dict[str, Path]:
+    root = cfg.output.directory / cfg.output.run_id
+    ra = root / "RA" / f"seed_{seed}"
+    evaluation = ra / "evaluation/validation/RA"
+    _require(not (ra / _PENDING).exists(), "Complete RA's pending checkpoint before checking the window reference")
+    return {"last": ra / _LAST, "best": ra / _BEST, "training_identity": ra / "training_identity.json",
+            "summary": evaluation / "summary.json", "predictions": evaluation / "predictions.npz",
+            "budget": root / "budget_lock.json", "frozen_manifest": cfg.checkpoint.run_manifest}
+
+
+def window_reference(cfg: Config, seed: int) -> dict:
+    path = window_reference_path(cfg, seed)
+    _require(path.is_file(), f"Run --stage window-check --seed {seed} first: {path}")
+    reference = _read_json(path)
+    _require(reference["format"] == "mf-window-reference-v1" and reference["seed"] == seed
+             and reference["raw_replay"]["passed"] is True and reference["ra_replay"]["passed"] is True
+             and reference["files"] == {key: _digest(source) for key, source in window_reference_sources(cfg, seed).items()}
+             and reference["replay_code"] == window_replay_code(), "The checked RA/RAW reference or replay code changed")
+    return reference
+
+
+def window_replay_code() -> dict:
+    files = ("evaluate.py", "retriever.py", "model.py", "dataset.py", "device_batches.py", "trainer.py")
+    return {file: _digest(Path(__file__).with_name(file)) for file in files}
 
 
 def _load(path: Path, context: CheckpointRun) -> tuple[dict, EpochState]:
@@ -167,6 +218,10 @@ def _load(path: Path, context: CheckpointRun) -> tuple[dict, EpochState]:
     _require(all(isinstance(payload[key], dict) for key in ("identity", "config", "progress", "model", "optimizer", "rng")),
              f"Malformed reranker checkpoint state: {path}")
     expected = _identity(context)
+    if context.run.variant in ("RA", "RB") and "code" in context.fingerprints:
+        legacy = _legacy_window_fingerprints(context.fingerprints)
+        if payload["identity"].get("fingerprints") == legacy:
+            expected["fingerprints"] = legacy
     changed = [key for key, value in expected.items() if payload["identity"].get(key) != value]
     _require(not changed, f"Reranker checkpoint identity differs in {changed}: {path}")
     _require(_contract(payload["config"]) == _contract(context.config), f"Reranker config differs: {path}")

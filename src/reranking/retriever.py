@@ -203,13 +203,13 @@ def _validation_preflight(cfg, protocol, bundle, resources, model, bank, device,
     return report
 
 
-def load_frozen(cfg: Config, split: SplitName = "validation") -> FrozenRetriever:
+def load_frozen(cfg: Config, split: SplitName = "validation", *, audit_general: bool = True) -> FrozenRetriever:
     """Load the exact frozen scorer and require validation parity before returning it."""
 
     from src.mzsgo_fa_benchmark.evaluate_test import load_general_bank
 
     _require(split in ("train", "validation", "general"), f"Unsupported split: {split}")
-    validation = build_protocol(cfg, "validation")
+    validation = build_protocol(cfg, "validation", audit_general=audit_general)
     _require(cfg.checkpoint.run_manifest.resolve() == (cfg.checkpoint.path.parent / "run_manifest.json").resolve(),
              "The checkpoint loader must use the audited adjacent run manifest")
     with isolated_b3_imports():
@@ -240,7 +240,7 @@ def load_frozen(cfg: Config, split: SplitName = "validation") -> FrozenRetriever
                  and not any(param.requires_grad for param in model.parameters()), "Unexpected frozen B3-FA scorer state")
         bank = _select_bank(resources["base_bank"], validation, device)
         parity = _validation_preflight(cfg, validation, bundle, resources, model, bank, device, bf16)
-        protocol = validation if split == "validation" else build_protocol(cfg, split)
+        protocol = validation if split == "validation" else build_protocol(cfg, split, audit_general=audit_general)
         if split == "general":
             payload, ordered, audit = load_general_bank(bundle, resources, cfg.retrieval.general_bank)
             _require(tuple(ordered) == protocol.go_ids and audit["sha256"] == cfg.retrieval.general_bank_sha256,

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
@@ -120,3 +122,67 @@ def select_windows(
                         masks[row], model.window_length, model.window_stride)
         for case_id in indices
     ) for row, indices in enumerate(row_case_ids))
+
+
+def valid_grid(padded: int, length: int, width: int, stride: int) -> np.ndarray:
+    """Reconstruct the valid slice of the scorer grid for a contiguous residue mask."""
+    _require(0 < length <= padded and min(width, stride) > 0, "Invalid scorer grid or empty protein mask")
+    return np.asarray([start for start in window_starts(padded, width, stride) if start < length], dtype=np.int64)
+
+
+def random_starts(pid: str, split: str, seed: int, padded: int, length: int, width: int, stride: int,
+                  top_lengths: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Select from one private per-protein permutation, conditional on Top1 length only."""
+    starts = valid_grid(padded, length, width, stride)
+    identity = json.dumps([seed, split, pid, padded, length, width, stride], separators=(",", ":"))
+    entropy = int.from_bytes(hashlib.sha256(identity.encode()).digest(), "big")
+    shuffled = np.random.Generator(np.random.PCG64(entropy)).permutation(starts)
+    lengths = np.minimum(width, length - shuffled)
+    first, counts = {}, {}
+    for start, size in zip(shuffled, lengths):
+        first.setdefault(int(size), int(start))
+        counts[size] = counts.get(size, 0) + 1
+    _require(all(size in first for size in top_lengths), f"No length-matched scorer window for {pid}")
+    return (np.asarray([first[size] for size in top_lengths]),
+            np.asarray([counts[size] for size in top_lengths]))
+
+
+def ranked_starts(pid: str, go: int, capture: Mapping[str, Any], mask: np.ndarray,
+                  width: int, stride: int, count: int) -> np.ndarray:
+    """Rank distinct valid windows with the unchanged mixed responsibility tie rule."""
+    original = _select_capture(pid, go, capture, mask, width, stride)
+    windows = capture["windows"]
+    weights = window_responsibilities(capture)
+    order = sorted(range(len(windows)), key=lambda i: (-weights[i], windows[i]["start"], windows[i]["end"]))
+    starts = [windows[index]["start"] - 1 for index in order[:count]]
+    _require(starts[0] == original.start, f"Ranked window Top1 differs for {pid}/GO:{go:07d}")
+    return np.asarray(starts + [-1] * (count - len(starts)), dtype=np.int32)
+
+
+def replay_ranked_windows(retriever: FrozenRetriever, batch: Mapping[str, Any], candidate_go_ids: np.ndarray,
+                          archived_raw: np.ndarray, count: int) -> np.ndarray:
+    """Observe the unchanged scorer on an original batch with audited candidate columns."""
+    from src.reranking.retriever import score_batch
+
+    pids = tuple(batch["protein_ids"])
+    bank = {go: col for col, go in enumerate(retriever.bank.go_ids)}
+    _require(retriever.parity.get("passed") is True and len(pids) == len(candidate_go_ids),
+             "Ranked windows need RAW parity and original candidate rows")
+    cases = [{"case_id": case, "protein_id": pid, "go_id": int(go), "go_column": bank[go]}
+             for case, (pid, go) in enumerate((pid, go) for pid, row in zip(pids, candidate_go_ids) for go in row)]
+    model = retriever.model
+    with LocalEvidenceCapture(model, pids, cases, len(bank)) as observer:
+        raw = score_batch(retriever, batch).float().cpu().numpy()
+    _require(observer.offset == len(pids) and observer.results.keys() == set(range(len(cases))),
+             "Ranked window replay missed candidate cases")
+    _require(raw.shape == archived_raw.shape and np.allclose(raw, archived_raw, atol=retriever.parity["raw_atol"], rtol=0),
+             "Ranked window replay differs from archived RAW scores")
+    # RAW tolerance alone cannot establish that candidates on the cutoff retain their ranks.
+    k = candidate_go_ids.shape[1]
+    columns = np.argsort(-raw, axis=1, kind="stable")[:, :k]
+    _require(np.array_equal(np.asarray(retriever.bank.go_ids)[columns], candidate_go_ids),
+             "Ranked window replay changed natural candidate order")
+    masks = batch["prot_attn_mask"].cpu().numpy()
+    starts = [ranked_starts(case["protein_id"], case["go_id"], observer.results[i], masks[i // k],
+                           model.window_length, model.window_stride, count) for i, case in enumerate(cases)]
+    return np.asarray(starts).reshape(*candidate_go_ids.shape, count)

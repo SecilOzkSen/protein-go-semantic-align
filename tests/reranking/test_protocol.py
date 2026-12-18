@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -16,7 +17,7 @@ import torch
 from src.ablations.b3_frequency_infonce.aligner import ProteinGoAligner
 from src.reranking import baseline, candidates, metrics, protocol, retriever
 from src.reranking.config import Decision, load_config
-from src.reranking.windows import select_windows
+from src.reranking.windows import random_starts, replay_ranked_windows, select_windows
 from src.training.collate import ContrastiveEmbCollator
 
 
@@ -206,6 +207,38 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Duplicate GO ID in bank"):
             self.frozen((30, 10, 10), self.protocol)
 
+    def test_ranked_windows_keep_old_top1_ties_tail_and_available_prefix(self):
+        embeddings = {"one": self.embeddings["long"][:2], "two": self.embeddings["long"][:4], **self.embeddings}
+        selected = np.full((len(embeddings), 1), 10)
+        frozen = self.frozen(self.ids, self.protocol)
+        # Keep the same local scorer; only adjust the observer's original batch IDs.
+        batch = ContrastiveEmbCollator()([{"protein_id": pid, "prot_emb": emb, "pos_go_ids": [20]}
+                                         for pid, emb in embeddings.items()])
+        raw = retriever.score_batch(frozen, batch)
+        old = select_windows(frozen, batch, selected, raw_scores=raw)
+        ranked = replay_ranked_windows(frozen, batch, selected, raw.numpy(), 3)
+        np.testing.assert_array_equal(ranked[..., 0], [[row[0].start] for row in old])
+        np.testing.assert_array_equal(ranked[:, 0], [[0, -1, -1], [0, 3, -1], [3, 4, 0], [0, 3, 4]])
+
+    def test_random_windows_use_only_top1_length_and_private_rng(self):
+        state = torch.random.get_rng_state()
+        numpy_state = np.random.get_state()
+        python_state = random.getstate()
+        lengths = np.array([4, 4, 2, 1])
+        starts, counts = random_starts("short", "validation", 42, 8, 5, 4, 3, lengths)
+        np.testing.assert_array_equal(starts, [0, 0, 3, 4])
+        np.testing.assert_array_equal(counts, np.ones(4))
+        repeated = [random_starts("long", "train", 42, 8, 8, 4, 3, lengths[:2]) for _ in range(2)]
+        np.testing.assert_array_equal(repeated[0], repeated[1])
+        self.assertIn(repeated[0][0][0], (0, 3, 4))
+        self.assertEqual(repeated[0][0][0], repeated[0][0][1])
+        np.testing.assert_array_equal(repeated[0][1], [3, 3])
+        torch.testing.assert_close(torch.random.get_rng_state(), state, atol=0, rtol=0)
+        result = np.random.get_state()
+        np.testing.assert_array_equal(result[1], numpy_state[1])
+        self.assertEqual((result[0], *result[2:]), (numpy_state[0], *numpy_state[2:]))
+        self.assertEqual(random.getstate(), python_state)
+
     def test_export_ignores_changed_labels_and_preserves_tied_and_padded_windows(self):
         changed = {pid: frozenset({30}) for pid in self.embeddings}
         alternate = replace(self.protocol, references=changed, source_references=changed)
@@ -249,6 +282,10 @@ class CandidateTests(unittest.TestCase):
             np.testing.assert_array_equal(shard.candidates["starts"], [[3, 3], [0, 0]])
             np.testing.assert_array_equal(shard.candidates["ends"], [[5, 5], [4, 4]])
             np.testing.assert_array_equal(shard.candidates["padded_ends"], [[7, 7], [4, 4]])
+            for row, pid in enumerate(pids):
+                choices = [random_starts(pid, "validation", 42, item.padded_batch_length, len(self.embeddings[pid]),
+                                         4, 3, item.candidates["valid_lengths"][row])[0] for item in (shard, altered)]
+                np.testing.assert_array_equal(*choices)
             prefix = candidates._read_part(original / "part-000000", self.protocol, pids, 2, 1, False)
             np.testing.assert_array_equal(prefix.candidates["go_ids"], [[10], [10]])
 

@@ -18,7 +18,7 @@ from src.mzsgo_fa_benchmark import evaluate_mzsgo_generic
 from src.reranking import metrics
 from src.reranking.baseline import _validation_inputs
 from src.reranking.candidates import _cache_path, _exclusive, _json_bytes, _top_columns, _write_json, load_budget_lock
-from src.reranking.config import Config, load_config, resolve_variant
+from src.reranking.config import LEARNED_VARIANTS, WINDOW_VARIANTS, Config, load_config, resolve_variant, window_policy
 from src.reranking.protocol import Protocol, _digest, _require, _read_json, build_protocol
 
 if TYPE_CHECKING:
@@ -197,7 +197,7 @@ def _reranked(cfg, protocol, labels, k, lock_sha, token_bank, model, general_raw
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
-        return logits, columns, start - setup_start, perf_counter() - start, peak
+        return logits, columns, start - setup_start, perf_counter() - start, peak, dataset.window_selection
     finally:
         model.train(was_training)
 
@@ -295,13 +295,14 @@ def evaluate_variant(
     for epoch selection. General always uses the locked validation threshold.
     """
     _require(split in ("validation", "general"), "Only validation and locked General evaluation are supported")
-    _require(model is None or (split == "validation" and cfg.variant in ("RA", "RB")),
+    _require(cfg.variant not in WINDOW_VARIANTS or split == "validation", "Window experiments are validation-only")
+    _require(model is None or (split == "validation" and cfg.variant in LEARNED_VARIANTS),
              "A live reranker can only be evaluated on validation")
     if cfg.variant == "R0":
         _require(token_bank is None and device_tokens is None, "R0 reads archived RAW scores without a token bank")
         cfg = replace(cfg, tokens=None)
     else:
-        _require(token_bank is not None, "RA and RB require the completed MF09 token bank")
+        _require(token_bank is not None, "Learned variants require the completed MF09 token bank")
     resolved = resolve_variant(cfg, cfg.variant)
     chosen_seed = cfg.sweep.screening_seed if seed is None else seed
     _require(type(chosen_seed) is int and chosen_seed in cfg.sweep.seeds, "Evaluation seed is outside the configured sweep")
@@ -395,7 +396,7 @@ def evaluate_variant(
         results = {"R0-full": full, "R0-at-K": top}
     else:
         setup = perf_counter() - start
-        logits, columns, dataset_setup, seconds, peak = _reranked(
+        logits, columns, dataset_setup, seconds, peak, window_selection = _reranked(
             cfg, protocol, labels, k, lock_sha, token_bank, model, archive["scores"] if archive is not None else None,
             device_tokens,
         )
@@ -403,11 +404,99 @@ def evaluate_variant(
                 "shared_extraction_included": False}
         identity["fixed_threshold_source"] = ("MF13 selected validation checkpoint" if best is not None
                                                else "MF08 R0@K validation threshold")
+        if window_selection is not None:
+            from src.reranking.checkpoints import window_reference_path
+
+            identity["window_selection"] = {**window_policy(cfg), **window_selection}
+            identity["window_reference_sha256"] = _digest(window_reference_path(cfg, chosen_seed))
         results = {cfg.variant: _benchmark(protocol, labels, logits, columns, name=cfg.variant, score_kind="logit",
                                            k=k, threshold=fixed, identity=identity, cost=cost)}
     if save:
         _save_results(destination, results)
     return results
+
+
+def check_window_reference(cfg: Config, seed: int, token_bank: GoTokenBank) -> dict:
+    """Replay a small original RAW check and one RA batch against its saved evaluation."""
+    import torch
+    from src.reranking.checkpoints import (_checked_best, _load, prepare_checkpoint_run, window_reference_sources,
+                                           window_replay_code)
+    from src.reranking.compare import _check_summary
+    from src.reranking.dataset import CandidateDataset, collate
+    from src.reranking.device_batches import stage_cuda_tokens
+    from src.reranking.model import WindowReranker
+    from src.reranking.retriever import load_frozen
+    from src.reranking.trainer import _LEGACY_TRAINER_SHA256, _initial_identity
+
+    ra = replace(cfg, variant="RA", resume=None)
+    paths = window_reference_sources(ra, seed)
+    hashes = {key: _digest(path) for key, path in paths.items()}
+    sources = _read_json(paths["frozen_manifest"])
+    context = prepare_checkpoint_run(ra, seed, token_bank)
+    _require(context.k == cfg.sweep.window_candidate_k, "Reference RA must use the locked window experiment GO budget")
+    last_payload, last = _load(paths["last"], context)
+    payload, best = _checked_best(paths["best"], context, last)
+    _require(last.next_epoch == cfg.optimizer.epochs or last.patience_count >= cfg.optimizer.patience,
+             "The matched RA reference must have completed training")
+    _require(best.selection_metric == _SELECTION_METRIC, "Reference RA was selected with a different metric")
+    dims = context.fingerprints["input_dimensions"]
+    n_train = sources["data"]["n_train_proteins"]
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(seed)
+        model = WindowReranker(dims["d_h"], dims["d_g"], resolve_variant(ra, "RA"))
+        initial = _initial_identity(context, model, n_train)
+    record = _read_json(paths["training_identity"])
+    original = record["initial"]
+    equal_fields = ("parameter_sha256", "first_epoch_protein_order_sha256", "training_settings_sha256", "n_train_proteins", "k", "scheduler")
+    epoch_order = [row["candidate_order_sha256"] for row in last.history]
+    _require(record["format"] == "mf-reranker-training-order-v1" and record["variant"] == "RA"
+             and record["run_id"] == cfg.output.run_id and record["seed"] == seed
+             and all(original[key] == initial[key] for key in equal_fields)
+             and original["trainer_source_sha256"] in (initial["trainer_source_sha256"], *_LEGACY_TRAINER_SHA256)
+             and original["input_fingerprints_sha256"] == hashlib.sha256(_json_bytes(last_payload["identity"]["fingerprints"])).hexdigest()
+             and record["candidate_order_sha256_by_epoch"] == epoch_order
+             and last.global_step == last.next_epoch * ((n_train + cfg.optimizer.batch_size - 1) // cfg.optimizer.batch_size),
+             "Reference RA initial weights, batch budget or candidate order cannot be verified")
+    raw = load_frozen(ra, "validation", audit_general=False).parity
+
+    summary = _read_json(paths["summary"])
+    _check_summary(summary, "RA", seed, "validation", ra, _read_json(paths["budget"]), hashes["budget"])
+    _require(summary["files"]["predictions.npz"] == hashes["predictions"]
+             and summary["identity"]["reranker_checkpoint_sha256"] == hashes["best"]
+             and summary["identity"]["token_cache_id"] == token_bank.directory.name
+             and summary["identity"]["selected_validation_epoch"] == best.completed_epoch
+             and summary["metrics"]["fixed_threshold"] == best.best_threshold, "RA archive is stale or checkpoint-mismatched")
+    protocol = build_protocol(ra, "validation", audit_general=False)
+    dataset = CandidateDataset(ra, "validation", token_bank)
+    n = min(cfg.optimizer.batch_size, len(dataset))
+    rows = [dataset[i] for i in range(n)]
+    pids = tuple(row.protein_id for row in rows)
+    ids = np.stack([row.go_ids.numpy() for row in rows])
+    with np.load(paths["predictions"], allow_pickle=False) as archive:
+        _require(tuple(archive["protein_ids"]) == protocol.protein_ids and pids == protocol.protein_ids[:n]
+                 and tuple(archive["go_ids"]) == protocol.go_ids and np.array_equal(archive["candidate_go_ids"][:n], ids),
+                 "RA reference archive has a different protein or GO order")
+        expected = archive["scores"][:n]
+    model.load_state_dict(payload["model"], strict=True)
+    model.to(cfg.runtime.device).eval()
+    device = next(model.parameters()).device
+    bank = stage_cuda_tokens(token_bank, device)
+    bf16 = cfg.runtime.training_autocast == "bfloat16"
+    with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=bf16):
+        actual = _score_batch(model, collate(rows, chunk_size=cfg.runtime.candidate_chunk_size), token_bank,
+                              expected_ids=ids, expected_raw=np.stack([row.raw_scores.numpy() for row in rows]),
+                              expected_labels=np.stack([row.labels.numpy() for row in rows]), device=device, device_tokens=bank)
+    delta = np.abs(actual.astype(np.float64) - expected)
+    atol = cfg.checks.raw_atol
+    _require(actual.shape == expected.shape and bool(np.isfinite(delta).all()) and float(delta.max()) <= atol,
+             f"Old RA validation logit replay failed: max_abs_diff={delta.max()}, atol={atol}")
+    _require(hashes == {key: _digest(path) for key, path in paths.items()}, "RA reference changed during replay")
+    return {"format": "mf-window-reference-v1", "seed": seed, "files": hashes,
+            "replay_code": window_replay_code(), "raw_replay": raw, "reference_initial": original,
+            "completed_epochs": last.next_epoch, "global_step": last.global_step, "candidate_order_sha256_by_epoch": epoch_order,
+            "runtime": context.fingerprints["runtime"], "selected_epoch": best.completed_epoch,
+            "selected_threshold": best.best_threshold, "ra_replay": {"passed": True, "protein_ids": pids,
+                "n_pairs": actual.size, "atol": atol, "rtol": 0, "max_absolute_logit_difference": float(delta.max())}}
 
 
 def open_cached_token_bank(cfg: Config, directory: Path) -> GoTokenBank:

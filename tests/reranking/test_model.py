@@ -21,6 +21,8 @@ from src.reranking.trainer import _optimizer_step
 SEED = 42
 RA = ResolvedVariant("RA", "mean", "fixture", (), Model(hidden_dim=2, dropout=0.0), None, None, None)
 RB = replace(RA, variant="RB", pooling="attention")
+RRAN = replace(RA, variant="RRan")
+K3 = replace(RA, variant="RA-K3")
 # Float32 dot products, softmax, and multi-chunk gradient sums round at different points.
 READOUT_TOL = {"atol": 1e-6, "rtol": 1e-6}
 GRAD_TOL = {"atol": 2e-7, "rtol": 1e-5}
@@ -86,6 +88,41 @@ class ReadoutTests(unittest.TestCase):
                 logits, features = _score_and_features(model, inputs)
                 torch.testing.assert_close(features[:, 2:4], expected_context, **READOUT_TOL)
                 torch.testing.assert_close(logits, torch.tensor([4.25]), **READOUT_TOL)
+
+    def test_window_variants_keep_legacy_one_window_logits_and_parameters(self):
+        inputs = _inputs()
+        legacy = torch.tensor([4.25])  # Controlled RA head: bias 1 + q 1 + residue mean 2 + RAW .25.
+        for run in (RA, RRAN, K3):
+            model = WindowReranker(2, 2, run).eval()
+            model.load_state_dict(self.ra.state_dict(), strict=True)
+            self.assertEqual([(key, p.shape) for key, p in model.named_parameters()],
+                             [(key, p.shape) for key, p in self.ra.named_parameters()])
+            row = inputs if run != K3 else replace(inputs, residue=inputs.residue.unsqueeze(1),
+                                                    residue_mask=inputs.residue_mask.unsqueeze(1))
+            logits, _ = _score_and_features(model, row)
+            torch.testing.assert_close(logits, legacy, **READOUT_TOL)
+
+    def test_equal_window_means_ignore_absent_slots_and_masked_values(self):
+        model = WindowReranker(2, 2, K3).eval()
+        model.load_state_dict(self.ra.state_dict(), strict=True)
+        inputs = _inputs()
+        residue = torch.tensor([[[[2., 1.], [4., 3.], [90., 90.]],
+                                 [[9., 4.], [99., 99.], [99., 99.]],
+                                 [[12., 6.], [91., 91.], [91., 91.]]]])
+        mask = torch.tensor([[[True, True, False], [True, False, False], [True, False, False]]])
+        for count, context in ((1, [3., 2.]), (2, [6., 3.]), (3, [8., 4.])):
+            valid = mask.clone()
+            valid[:, count:] = False
+            row = replace(inputs, residue=residue, residue_mask=valid)
+            logits, features = _score_and_features(model, row)
+            tokens = inputs.go_tokens.masked_fill(~(inputs.go_token_mask & inputs.segment_present.unsqueeze(-1)).unsqueeze(-1), 99)
+            changed, _ = _score_and_features(model, replace(row, residue=residue.masked_fill(~valid.unsqueeze(-1), -99),
+                                                           go_tokens=tokens))
+            torch.testing.assert_close(features[:, 2:4], torch.tensor([context]), **READOUT_TOL)
+            torch.testing.assert_close(logits, torch.tensor([context[0] + 2.25]), **READOUT_TOL)
+            torch.testing.assert_close(changed, logits, atol=0, rtol=0)
+        with self.assertRaisesRegex(ValueError, "at least one valid residue"):
+            model(replace(inputs, residue=residue, residue_mask=torch.zeros_like(mask)))
 
     def _attention_score(self, inputs):
         # Observe the actual attention passed to the value multiplication while leaving bmm intact.
@@ -176,14 +213,22 @@ def _training_inputs():
 class ChunkedBackwardTests(unittest.TestCase):
     def test_production_chunked_backward_matches_full_batch_for_both_variants(self):
         proteins, bank = _training_inputs()
+        for variant in (RA, RB, K3):
+            with self.subTest(variant=variant.variant):
+                rows = proteins if variant != K3 else [replace(row, window_indices=torch.tensor([[0, 1, -1],
+                                                                                                  [0, -1, -1],
+                                                                                                  [1, 0, -1]])) for row in proteins]
+                self._check_chunked_backward(rows, bank, variant)
+
+    def _check_chunked_backward(self, proteins, bank, variant):
         full = collate(proteins, chunk_size=6)
         chunked = collate(proteins, chunk_size=4)
         self.assertEqual(_check_chunks(full, bank), _check_chunks(chunked, bank))
         # The first slice crosses protein boundaries and the second slice is short.
         self.assertEqual([len(chunk.pairs.labels) for chunk in chunked.iter_chunks(bank)], [4, 2])
         fixed = next(full.iter_chunks(bank))
-        for resolved in (RA, RB):
-            with self.subTest(variant=resolved.variant), torch.random.fork_rng(devices=[]):
+        for resolved in (variant,):
+            with torch.random.fork_rng(devices=[]):
                 torch.manual_seed(SEED)
                 reference = WindowReranker(2, 2, resolved)
                 split = WindowReranker(2, 2, resolved)

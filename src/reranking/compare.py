@@ -16,7 +16,7 @@ from src.mzsgo_fa_benchmark import evaluate_mzsgo_generic as benchmark
 from src.reranking import metrics
 from src.reranking.baseline import _meets
 from src.reranking.candidates import BUDGET_LOCK_FORMAT, _budget_rule, _exclusive, _top_columns, _write_json
-from src.reranking.config import Config, load_config, resolve_variant
+from src.reranking.config import WINDOW_VARIANTS, Config, Variant, load_config, resolve_variant, window_policy
 from src.reranking.protocol import _digest, _order_digest, _read_json, _require
 
 
@@ -24,7 +24,6 @@ Split = Literal["validation", "general"]
 _FULL, _TOP = "R0-full", "R0-at-K"
 _MODELS = (_FULL, _TOP, "RA", "RB")
 _CONTRASTS = (("RB", "RA"), ("RA", _FULL), ("RB", _FULL), ("RA", _TOP), ("RB", _TOP), (_TOP, _FULL))
-_PRIMARY = "RB - RA"
 _FMAX = "benchmark_protein_fmax"
 _AUPR = "benchmark_protein_pr_trapezoidal_aupr"
 _FIXED = "benchmark_f1_at_fixed"
@@ -95,6 +94,18 @@ def _check_summary(summary: dict, name: str, seed: int, split: Split, cfg: Confi
         epoch = identity["selected_validation_epoch"]
         _require(type(epoch) is int and epoch >= 0 and identity["fixed_threshold_source"] == "MF13 selected validation checkpoint",
                  "Learned evaluation must come from a validation-selected checkpoint")
+    if name in WINDOW_VARIANTS:
+        from src.reranking.candidates import window_cache_record
+        from src.reranking.checkpoints import window_reference, window_reference_path
+
+        selected = replace(cfg, variant=name, resume=None)
+        window_reference(selected, seed)
+        directory, record = window_cache_record(selected, split, lock["k"])
+        _require(identity["window_selection"] == {**window_policy(selected), "cache_id": directory.name,
+                 "complete_sha256": _digest(directory / "complete.json"), "coverage": record["coverage"]},
+                 "Window evaluation was produced with different cache or selection policy")
+        _require(identity["window_reference_sha256"] == _digest(window_reference_path(selected, seed)),
+                 "Window evaluation uses a different matched RA reference")
 
 
 def _load_run(directory: Path, name: str, seed: int, split: Split, cfg: Config,
@@ -273,11 +284,17 @@ def _delta(left: _RunResult, right: _RunResult, left_name: str, right_name: str)
     return {key: a[key] - b[key] if key != _AUPR or common_pr else None for key in (_FMAX, _AUPR, _AP, _FIXED)}
 
 
-def compare_runs(cfg: Config, split: Split = "validation") -> dict:
+def compare_runs(cfg: Config, split: Split = "validation", *, window_variant: Variant | None = None,
+                 seed: int | None = None) -> dict:
     """Reproduce paired contrasts from the MF08 lock and exported MF15 evaluation files."""
     _require(split in ("validation", "general"), "Only validation and locked General comparisons are supported")
+    _require(window_variant is None or (window_variant in WINDOW_VARIANTS and split == "validation"),
+             "Window comparisons require a validation window experiment")
+    _require(seed is None or (window_variant is not None and seed in cfg.sweep.seeds), "Invalid comparison seed")
     resolved = resolve_variant(replace(cfg, resume=None), "R0")
-    seeds = cfg.sweep.seeds
+    seeds = (seed if seed is not None else cfg.sweep.screening_seed,) if window_variant else cfg.sweep.seeds
+    models = ("RA", window_variant) if window_variant else _MODELS
+    comparisons = ((window_variant, "RA"),) if window_variant else _CONTRASTS
     baseline_seed = cfg.sweep.screening_seed
     root = cfg.output.directory / cfg.output.run_id
     lock_path = root / "budget_lock.json"
@@ -285,7 +302,7 @@ def compare_runs(cfg: Config, split: Split = "validation") -> dict:
     runs, missing = {}, []
     token_id = None
     anchor = None
-    for name in _MODELS:
+    for name in models:
         variant = "R0" if name in (_FULL, _TOP) else name
         for seed in (baseline_seed,) if variant == "R0" else seeds:
             base = root / variant / f"seed_{seed}" / "evaluation" / split
@@ -311,11 +328,11 @@ def compare_runs(cfg: Config, split: Split = "validation") -> dict:
     def key(name, seed):
         return name, baseline_seed if name in (_FULL, _TOP) else seed
 
-    pairs = {(key(left, seed), key(right, seed)) for left, right in _CONTRASTS for seed in seeds
+    pairs = {(key(left, seed), key(right, seed)) for left, right in comparisons for seed in seeds
              if key(left, seed) in runs and key(right, seed) in runs}
     boot = _bootstrap(cfg, runs, pairs)
     per_seed, contrasts = [], []
-    for left, right in _CONTRASTS:
+    for left, right in comparisons:
         contrast = f"{left} - {right}"
         contrast_seeds = (baseline_seed,) if (left, right) == (_TOP, _FULL) else seeds
         differences, samples = [], []
@@ -345,6 +362,8 @@ def compare_runs(cfg: Config, split: Split = "validation") -> dict:
         decision = {"status": "descriptive_only", "comment": "General results are reported for held-out evaluation."}
     elif missing:
         decision = {"status": "pending", "comment": "The validation decision awaits all configured paired evaluations."}
+    elif window_variant:
+        decision = {"status": "descriptive_only", "comment": "This comparison uses one matched validation seed."}
     else:
         delta, ci = primary["mean_delta"][_FMAX], primary["paired_mean_fmax_ci"]
         advantage = "RB" if _meets(delta, practical) and ci[0] > 0 else "RA" if _meets(-delta, practical) and ci[1] < 0 else None
@@ -353,9 +372,10 @@ def compare_runs(cfg: Config, split: Split = "validation") -> dict:
                                 if advantage else "Validation has no directional interval with a practical point difference.")}
     _require(_digest(lock_path) == lock_sha, "Budget lock changed during comparison")
     model_rows = [{"model": name, "seed": seed, "result": runs[name, seed].record if (name, seed) in runs else None}
-                  for name in _MODELS for seed in ((baseline_seed,) if name in (_FULL, _TOP) else seeds)]
+                  for name in models for seed in ((baseline_seed,) if name in (_FULL, _TOP) else seeds)]
     return {"format": "mf-paired-comparison-v1", "split": split, "run_id": cfg.output.run_id, "k": lock["k"],
-            "status": "incomplete" if missing else "complete", "seeds": list(seeds), "shared_r0_seed": baseline_seed,
+            "status": "incomplete" if missing else "complete", "seeds": list(seeds),
+            "shared_r0_seed": None if window_variant else baseline_seed,
             "provenance": {"budget_lock": str(lock_path), "budget_sha256": lock_sha,
                            "metric_version": lock["metric_version"], "comparison_sha256": _digest(Path(__file__)),
                            "candidate_cache_id": lock["candidate_cache_id"], "token_cache_id": token_id,
@@ -364,7 +384,7 @@ def compare_runs(cfg: Config, split: Split = "validation") -> dict:
             "bootstrap": {"unit": "whole protein", "sampling": "shared with replacement across runs and seeds",
                           "seed": cfg.bootstrap.seed, "repeats": cfg.bootstrap.repeats, "confidence": cfg.bootstrap.confidence,
                           "interval": "percentile; aggregate uses each replicate's mean across available paired seeds"},
-            "decision": {**decision, "primary_contrast": _PRIMARY, "practical_fmax_difference": practical},
+            "decision": {**decision, "primary_contrast": primary["contrast"], "practical_fmax_difference": practical},
             "models": model_rows, "missing": missing, "seed_deltas": per_seed, "contrasts": contrasts}
 
 
@@ -395,11 +415,12 @@ def _markdown(report: dict) -> str:
         costs.append((row["model"], row["seed"], *(cost.get(key) for key in _COSTS)))
     confidence = f"{report['bootstrap']['confidence']:.0%} paired CI"
     keys = (_FMAX, _AUPR, _AP, _FIXED)
+    r0_seed = report["shared_r0_seed"]
     return "\n".join([
         f"# MF reranker comparison · {report['split']} · K={k}", "", f"**{report['status']}**. {decision['comment']}",
-        f"Primary contrast RB − RA. Practical Fmax difference {show(decision['practical_fmax_difference'])}.",
+        f"Primary contrast {decision['primary_contrast']}. Practical Fmax difference {show(decision['practical_fmax_difference'])}.",
         total_comment,
-        f"R0 is shared across the paired seeds. Its artifacts are stored under seed {report['shared_r0_seed']}.", "",
+        f"R0 artifacts use seed {r0_seed}." if r0_seed is not None else "", "",
         "## Evaluation", "", *table(("Model", "Seed", "Fmax", "PR AUPR", f"mAP@{k}", f"Recall@{k}", "Fixed F1",
                                    "Best threshold", "Fixed threshold", "PR recall range"), models), "",
         "## Paired seed differences", "", *table(("Contrast", "Seed", "ΔFmax", "ΔAUPR", "ΔmAP@K", "ΔFixed F1", confidence),
@@ -413,7 +434,7 @@ def _markdown(report: dict) -> str:
         "Intervals use shared protein draws across seeds. Seed SD describes the spread of paired point differences.", "",
         "## Evaluation cost", "", *table(("Model", "Seed", "Setup s", "Metrics s", "Reranker s", "Total s", "s/protein",
                                             "Peak GPU bytes"), costs), "",
-        "Evaluation timings exclude shared candidate extraction. The two R0 rows share their setup time.", "",
+        "Evaluation timings exclude shared candidate extraction.", "",
     ])
 
 
@@ -421,6 +442,8 @@ def save_comparison(cfg: Config, report: dict) -> int:
     """Publish the comparison used by the standalone and experiment CLIs."""
     root = cfg.output.directory / cfg.output.run_id
     base = f"comparison.{report['split']}"
+    if report["shared_r0_seed"] is None:
+        base += f".{report['models'][-1]['model']}.seed_{report['seeds'][0]}"
     with _exclusive(root), tempfile.TemporaryDirectory(prefix=".stage-", dir=root) as tmp:
         json_path, md_path = (Path(tmp) / f"{base}.{extension}" for extension in ("json", "md"))
         _write_json(json_path, report)

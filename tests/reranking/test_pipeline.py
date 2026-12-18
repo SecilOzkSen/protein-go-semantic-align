@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stdout
 from dataclasses import replace
+from functools import wraps
 import hashlib
 from io import StringIO
 import json
@@ -11,6 +12,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -18,8 +20,12 @@ import numpy as np
 import torch
 import yaml
 
-from src.reranking import candidates, go_tokens, protocol
+from src.reranking import candidates, go_tokens, protocol, windows
+from src.reranking.checkpoints import _load, prepare_checkpoint_run, window_reference_path
+from src.reranking.compare import compare_runs
 from src.reranking.config import load_config
+from src.reranking.dataset import CandidateDataset
+from src.reranking.evaluate import check_window_reference, open_cached_token_bank
 from src.reranking.tracking import RunLogger
 
 
@@ -120,7 +126,7 @@ def _write_yaml(root, paths, hashes, residue_digest):
     )
     # Rank 2 and rank 4 are positive on validation. Recall is 1/2 at K=2 and 1 at K=4.
     # At K=4, oracle F is 1 and RAW Fmax is 2/3. Use the original decision rules.
-    config["sweep"] = {"ks": [2, 4], "seeds": [SEED]}
+    config["sweep"] = {"ks": [2, 4], "seeds": [SEED], "window_candidate_k": 4, "selection_seed": SEED}
     config["tokens"].update(cache_dir="${MF21_TOKEN_ROOT}", go_text=str(paths["canonical_text"]),
                             go_text_sha256=hashes["canonical_text"], encoder_id="fixture/mf21-encoder",
                             encoder_revision="a" * 40, tokenizer_revision="a" * 40, segment_max_length=3)
@@ -346,5 +352,69 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(protocol._digest(paths["checkpoint"]), hashes["checkpoint"])
             self.assertFalse((experiment / "experiment_lock.json").exists())
             self.assertFalse(list(experiment.glob("*/seed_*/evaluation/general")))
+            self._check_window_extensions(cfg, env, yaml_path, token_bank, experiment, before)
             print(f"[MF21 PASS] synthetic CPU fixture={root} seed={SEED} K=4; "
                   f"RA/RB each ran 2 steps; isolated RB max logit difference={max_difference:.8g}", flush=True)
+
+    def _check_window_extensions(self, cfg, env, yaml_path, token_bank, experiment, before):
+        # This fixture has two valid grid starts, 0 and 1, and intentionally lacks real B3-FA weights.
+        simulated = SimpleNamespace(parity={"passed": True, "fixture": "synthetic RAW stub"},
+                                    bank=SimpleNamespace(go_ids=GO_IDS))
+
+        @wraps(windows.replay_ranked_windows)
+        def ranked(_retriever, _batch, ids, _raw, count):
+            self.assertEqual(count, 3)
+            return np.broadcast_to(np.array([0, 1, -1], dtype=np.int32), (*ids.shape, count)).copy()
+
+        with patch.dict(os.environ, env), patch("src.reranking.retriever.load_frozen", return_value=simulated), \
+                patch("src.reranking.windows.replay_ranked_windows", new=ranked):
+            bank = open_cached_token_bank(cfg, token_bank)
+            reference = check_window_reference(cfg, SEED, bank)
+            self.assertEqual(reference["ra_replay"]["max_absolute_logit_difference"], 0.)
+            candidates._atomic_json(window_reference_path(cfg, SEED), reference)
+            ra = CandidateDataset(cfg, "validation", bank)
+            for variant in ("RRan", "RA-K3"):
+                selected = replace(cfg, variant=variant)
+                for split in ("train", "validation"):
+                    directory = candidates.prepare_window_cache(selected, split, 4)
+                    self.assertEqual(candidates.prepare_window_cache(selected, split, 4), directory)
+                active = CandidateDataset(selected, "validation", bank)
+                for original, new in zip(ra, active):
+                    self.assertEqual(original.token_bank_path, new.token_bank_path)
+                    torch.testing.assert_close(original.go_ids, new.go_ids, atol=0, rtol=0)
+                    torch.testing.assert_close(original.raw_scores, new.raw_scores, atol=0, rtol=0)
+                    torch.testing.assert_close(original.labels, new.labels, atol=0, rtol=0)
+                directory, receipt = candidates.window_cache_record(selected, "validation", 4)
+                stats = receipt["coverage"]
+                self.assertEqual(stats["n_one_window" if variant == "RRan" else "n_two_windows"], 8)
+                manifest = directory / "manifest.json"
+                original_manifest = manifest.read_bytes()
+                for key, value in (("policy", "wrong"), ("windows_per_candidate", 9), ("selection_seed", 17)):
+                    candidates._atomic_json(manifest, {**json.loads(original_manifest), key: value})
+                    with self.assertRaisesRegex(ValueError, "policy or manifest mismatch"):
+                        candidates.window_cache_record(selected, "validation", 4)
+                manifest.write_bytes(original_manifest)
+                with self.assertRaisesRegex(ValueError, "compatible.*window cache"):
+                    candidates.window_cache_record(replace(selected, sweep=replace(selected.sweep, selection_seed=9)),
+                                                   "validation", 4)
+                log = self._cli(yaml_path, variant, env)
+                self.assertIn(f"[MF18 TRAIN] {variant}/{SEED} on cpu", log)
+                run = experiment / variant / f"seed_{SEED}"
+                checkpoint = torch.load(run / "last.pt", map_location="cpu", weights_only=True)
+                self.assertEqual(checkpoint["progress"]["global_step"], reference["global_step"])
+                self.assertEqual(checkpoint["identity"]["fingerprints"]["windows"]["validation"]["cache_id"], directory.name)
+                summary = protocol._read_json(run / "evaluation" / "validation" / variant / "summary.json")
+                self.assertEqual(summary["identity"]["window_selection"]["coverage"], stats)
+                self.assertEqual(summary["identity"]["token_cache_id"], token_bank.name)
+                comparison = compare_runs(selected, window_variant=variant, seed=SEED)
+                self.assertEqual(comparison["status"], "complete")
+                self.assertEqual(comparison["contrasts"][0]["contrast"], f"{variant} - RA")
+                context = prepare_checkpoint_run(selected, SEED, bank)
+                for field, value in (("policy", "wrong"), ("windows_per_candidate", 9), ("selection_seed", 17)):
+                    altered = {**context.fingerprints, "windows": {**context.fingerprints["windows"], field: value}}
+                    with self.assertRaisesRegex(ValueError, "identity differs in.*fingerprints"):
+                        _load(run / "last.pt", replace(context, fingerprints=altered))
+                print(f"[WIN01 FIXTURE PASS] {variant}/{SEED} K=4 steps={reference['global_step']} "
+                      f"RA replay max_abs_diff={reference['ra_replay']['max_absolute_logit_difference']} "
+                      f"coverage={stats}", flush=True)
+            self.assertEqual(before, {path: (protocol._digest(path), path.stat().st_mtime_ns) for path in before})

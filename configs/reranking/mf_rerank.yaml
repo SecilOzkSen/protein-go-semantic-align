@@ -1,4 +1,4 @@
-# Shared MF reranking pilot. Edit only variant to select R0, RA or RB.
+# Shared MF reranking pilot. Select R0, RA, RB, RRan or RA-K3 with variant.
 # All ${...} values must be exported before loading; paths must point to the actual inputs.
 # The defaults marked "proposed" are pilot choices, not settings from the B3-FA run.
 variant: RA
@@ -44,6 +44,9 @@ sweep:
   ks: [100, 200]
   # Proposed paired seeds. The first entry is the screening seed.
   seeds: [42, 43, 44]
+
+  window_candidate_k: 200
+  selection_seed: 42
 
 decision:
   minimum_validation_recall: 0.90

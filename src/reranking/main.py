@@ -10,15 +10,15 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from src.reranking.config import Config, Run, Variant, load_config, resolve_variant
+from src.reranking.config import ORIGINAL_VARIANTS, WINDOW_VARIANTS, Config, Run, Variant, load_config, resolve_variant, window_policy
 from src.reranking.protocol import _digest, _read_json, _require
 
 if TYPE_CHECKING:
     from src.reranking.go_tokens import GoTokenBank
 
 
-_VARIANTS = ("R0", "RA", "RB")
-_STAGES = ("dry-run", "prepare", "train", "evaluate", "compare", "validation", "freeze", "general")
+_VARIANTS = ORIGINAL_VARIANTS
+_STAGES = ("dry-run", "window-check", "prepare", "train", "evaluate", "compare", "validation", "freeze", "general")
 _PREPARED = "prepared_inputs.json"
 _FROZEN = "experiment_lock.json"
 _FROZEN_FORMAT = "mf-reranking-frozen-experiment-v1"
@@ -118,6 +118,16 @@ def _prepare(cfg: Config, variants: tuple[Variant, ...]) -> tuple[Budget, GoToke
     shared = _variant(cfg, "R0")
     lock_path = _root(cfg) / "budget_lock.json"
     with _stage_lock(cfg, Path("prepare")):
+        if len(variants) == 1 and variants[0] in WINDOW_VARIANTS:
+            from src.reranking.candidates import prepare_window_cache, window_cache_record
+
+            budget = _budget(cfg)
+            bank = _prepared_bank(cfg, budget)
+            for split in ("train", "validation"):
+                path = prepare_window_cache(cfg, split, budget.k)
+                _, record = window_cache_record(cfg, split, budget.k)
+                print(f"[WIN01 COVERAGE] {cfg.variant} {split} {path} {json.dumps(record['coverage'], sort_keys=True)}", flush=True)
+            return budget, bank
         if not lock_path.exists():
             export_candidates(shared, "validation")
             decision = select_budget(shared)
@@ -159,7 +169,12 @@ def _training_state(cfg: Config, run: Run, bank: GoTokenBank, budget: Budget):
         return last, {"sha256": _digest(best_path), "epoch": best.completed_epoch, "threshold": best.best_threshold}
 
 
-def _finished(cfg: Config, state) -> bool:
+def _finished(cfg: Config, state, seed: int | None = None) -> bool:
+    if cfg.variant in WINDOW_VARIANTS:
+        from src.reranking.checkpoints import window_reference
+
+        reference = window_reference(cfg, seed)
+        return state.next_epoch == reference["completed_epochs"] and state.global_step == reference["global_step"]
     return state.next_epoch >= cfg.optimizer.epochs or state.patience_count >= cfg.optimizer.patience
 
 
@@ -170,7 +185,7 @@ def _train(cfg: Config, run: Run, bank: GoTokenBank, budget: Budget) -> None:
     with _run_lock(cfg, run):
         if not pending.exists() and last.is_file() and best.is_file():
             state, _ = _training_state(cfg, run, bank, budget)
-            if _finished(cfg, state):
+            if _finished(cfg, state, run.seed):
                 if run.resume_checkpoint is not None:
                     _require(_digest(run.resume_checkpoint) == _digest(last), "YAML resume differs from the last checkpoint")
                 print(f"[MF18 SKIP] {run.variant}/{run.seed} training complete", flush=True)
@@ -184,7 +199,7 @@ def _train(cfg: Config, run: Run, bank: GoTokenBank, budget: Budget) -> None:
                      f"Training history exists without an epoch checkpoint: {run.directory}. Preserve it before starting a new run ID.")
         print(f"[MF18 TRAIN] {run.variant}/{run.seed} on {cfg.runtime.device}", flush=True)
         state = fit(cfg, run.seed, bank)
-        _require(_finished(cfg, state), f"Training returned before its stopping condition: {run.directory}")
+        _require(_finished(cfg, state, run.seed), f"Training returned before its stopping condition: {run.directory}")
 
 
 def _evaluation_records(cfg: Config, run: Run, split: str, budget: Budget,
@@ -221,7 +236,7 @@ def _evaluate(cfg: Config, run: Run, split: str, budget: Budget, bank: GoTokenBa
         if run.variant != "R0":
             if winner is None:
                 state, winner = _training_state(cfg, run, bank, budget)
-                _require(_finished(cfg, state), f"Finish MF16 training before evaluation: {run.directory}")
+                _require(_finished(cfg, state, run.seed), f"Finish MF16 training before evaluation: {run.directory}")
             else:
                 _require(_digest(run.directory / "best.pt") == winner["sha256"], "Frozen winner changed before evaluation")
         destination = run.directory / "evaluation" / split
@@ -233,10 +248,11 @@ def _evaluate(cfg: Config, run: Run, split: str, budget: Budget, bank: GoTokenBa
             evaluate_variant(cfg, split, seed=run.seed, token_bank=bank)
 
 
-def _comparison(cfg: Config, split: str) -> int:
+def _comparison(cfg: Config, split: str, seed: int | None = None) -> int:
     from src.reranking.compare import compare_runs, save_comparison
 
-    return save_comparison(cfg, compare_runs(cfg, split))
+    return save_comparison(cfg, compare_runs(cfg, split, window_variant=cfg.variant if cfg.variant in WINDOW_VARIANTS else None,
+                                            seed=seed))
 
 
 def _general_identity(cfg: Config, budget: Budget) -> dict:
@@ -318,7 +334,7 @@ def _general(cfg: Config, variants: tuple[Variant, ...], seed: int | None, budge
         export_candidates(_variant(cfg, "R0"), "general", k_lock=_root(cfg) / "budget_lock.json")
     for selected, run in jobs:
         _evaluate(selected, run, "general", budget, None if run.variant == "R0" else bank, winners[run.variant, run.seed])
-    return _comparison(cfg, "general") if variants == _VARIANTS and seed is None else 0
+    return _comparison(_variant(cfg, "R0"), "general") if variants == _VARIANTS and seed is None else 0
 
 
 def _plan(cfg: Config, variants: tuple[Variant, ...], seed: int | None) -> dict:
@@ -361,24 +377,30 @@ def main(argv: list[str] | None = None) -> int:
         "Validation stops at the validation split; freeze and general are explicit."))
     parser.add_argument("--config", type=Path, required=True, help="Shared MF YAML")
     parser.add_argument("--stage", choices=_STAGES, default="dry-run", help="Execution stage (default: dry-run)")
-    parser.add_argument("--variant", choices=(*_VARIANTS, "all"), help="Variant selection (default: YAML variant; all for compare/freeze)")
+    parser.add_argument("--variant", choices=(*_VARIANTS, *WINDOW_VARIANTS, "all"),
+                        help="Variant selection; all retains R0, RA and RB")
     parser.add_argument("--seed", type=int, help="Limit learned jobs to one configured seed; R0 uses the screening seed")
     parser.add_argument("--experiment-lock", type=Path, help="Frozen record from --stage freeze; required for general")
     args = parser.parse_args(argv)
     if (args.stage == "general") != (args.experiment_lock is not None):
         parser.error("--experiment-lock is required for general and only accepted in that stage")
-    if args.stage in ("compare", "freeze") and (args.variant not in (None, "all") or args.seed is not None):
+    window_compare = args.stage == "compare" and args.variant in WINDOW_VARIANTS
+    if args.stage in ("compare", "freeze") and not window_compare and (args.variant not in (None, "all") or args.seed is not None):
         parser.error("compare and freeze cover all configured variants and seeds")
     if args.seed is not None and args.stage == "prepare":
         parser.error("prepare shares inputs across all seeds")
     try:
-        override = "R0" if args.stage == "compare" else args.variant if args.variant in _VARIANTS else None
-        group = args.variant == "all" or args.stage in ("compare", "freeze")
-        read_only_resume = args.stage in ("prepare", "evaluate", "compare", "freeze", "general") or override == "R0"
+        override = "R0" if args.stage == "compare" and not window_compare else args.variant if args.variant != "all" else None
+        group = args.variant == "all" or (args.stage in ("compare", "freeze") and not window_compare)
+        read_only_resume = args.stage in ("prepare", "evaluate", "compare", "freeze", "general", "window-check") or override == "R0"
         cfg = load_config(args.config, variant=override, skip_r0_tokens=not group or args.stage == "compare",
                           ignore_resume=read_only_resume)
-        variants = _VARIANTS if args.variant == "all" or args.stage in ("compare", "freeze") else (cfg.variant,)
+        variants = _VARIANTS if group else (cfg.variant,)
+        window = len(variants) == 1 and cfg.variant in WINDOW_VARIANTS
+        if window and args.seed is None and args.stage != "prepare":
+            args.seed = cfg.resume.seed if cfg.resume is not None else cfg.sweep.screening_seed
         _require(args.seed is None or args.seed in cfg.sweep.seeds, "Seed is outside the configured sweep")
+        _require(not window or args.stage != "general", "Window experiments are validation-only")
         _require(variants != ("R0",) or args.seed in (None, cfg.sweep.screening_seed), "R0 uses the screening seed")
         if cfg.resume is not None and args.stage in ("train", "validation"):
             _require(variants == (cfg.resume.variant,) and args.seed in (None, cfg.resume.seed),
@@ -388,10 +410,33 @@ def main(argv: list[str] | None = None) -> int:
             for variant in variants:
                 resolve_variant(_variant(cfg, variant), variant)
         if args.stage == "dry-run":
-            print(json.dumps(_plan(cfg, variants, args.seed), indent=2, default=str))
+            plan = _plan(cfg, variants, args.seed)
+            if window:
+                plan["window_selection"] = window_policy(cfg)
+                plan["window_candidate_k"] = cfg.sweep.window_candidate_k
+            print(json.dumps(plan, indent=2, default=str))
+            return 0
+        if args.stage == "window-check":
+            from src.reranking.candidates import _atomic_json
+            from src.reranking.checkpoints import window_reference_path
+            from src.reranking.evaluate import check_window_reference
+
+            _require(len(variants) == 1 and variants[0] in ("RA", *WINDOW_VARIANTS), "Choose RA, RRan or RA-K3 for window-check")
+            seed = cfg.sweep.screening_seed if args.seed is None else args.seed
+            budget = _budget(cfg)
+            bank = _prepared_bank(cfg, budget)
+            with _stage_lock(cfg, Path(f"window-check.{seed}")):
+                report = check_window_reference(cfg, seed, bank)
+                path = window_reference_path(cfg, seed)
+                _atomic_json(path, report)
+                print(f"[WIN01 PASS] {path} {json.dumps(report['ra_replay'], sort_keys=True)}", flush=True)
             return 0
         if args.stage == "compare":
-            return _comparison(cfg, "validation")
+            return _comparison(cfg, "validation", args.seed)
+        if window and args.stage in ("train", "evaluate", "validation"):
+            from src.reranking.checkpoints import window_reference
+
+            window_reference(cfg, args.seed)
         if args.stage == "train":
             variants = tuple(variant for variant in variants if variant != "R0")
             _require(bool(variants), "R0 has no training stage")
@@ -414,7 +459,9 @@ def main(argv: list[str] | None = None) -> int:
                 _train(selected, run, active_bank, budget)
             if args.stage in ("evaluate", "validation"):
                 _evaluate(selected, run, "validation", budget, active_bank)
-        return _comparison(cfg, "validation") if args.stage == "validation" and variants == _VARIANTS and args.seed is None else 0
+        if args.stage == "validation" and variants == _VARIANTS and args.seed is None:
+            return _comparison(_variant(cfg, "R0"), "validation")
+        return 0
     except (OSError, ValueError, KeyError) as error:
         parser.exit(2, f"[MF18 ERROR] {error}\n")
 

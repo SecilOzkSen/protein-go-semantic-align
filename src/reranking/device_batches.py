@@ -6,7 +6,7 @@ from collections.abc import Iterator
 
 import torch
 
-from src.reranking.dataset import CandidateBatch, CandidateChunk, ModelInputs, PairMetadata
+from src.reranking.dataset import CandidateBatch, CandidateChunk, ModelInputs, PairMetadata, gather_windows
 from src.reranking.go_tokens import GoTokenBank
 from src.reranking.protocol import _require
 
@@ -33,6 +33,9 @@ class DeviceTokenBank:
         """Upload one packed batch, then gather the original contiguous chunks on device."""
         _require(self.source.directory == batch.token_bank_path, "Batch and GO token bank identities differ")
         _require(bool(batch.window_masks.any(dim=1).all()), "Every candidate window must contain at least one valid residue")
+        if batch.window_indices.ndim == 2:
+            _require(bool((batch.window_indices >= 0).any(dim=1).all()),
+                     "Every candidate must contain at least one valid residue window")
         try:
             token_rows = [self.source._rows[go] for go in batch.pairs.go_ids.tolist()]
         except KeyError as error:
@@ -47,8 +50,9 @@ class DeviceTokenBank:
         for start in range(0, len(token_rows), batch.chunk_size):
             rows = slice(start, start + batch.chunk_size)
             windows, tokens = window_indices[rows], token_indices[rows]
+            residue, residue_mask = gather_windows(window_bank, window_masks, windows)
             yield CandidateChunk(ModelInputs(
-                window_bank.index_select(0, windows), window_masks.index_select(0, windows),
+                residue, residue_mask,
                 self.embeddings.index_select(0, tokens), self.mask.index_select(0, tokens),
                 self.present.index_select(0, tokens), raw[rows],
             ), PairMetadata(pairs.protein_indices[rows], pairs.go_ids[rows], pairs.ranks[rows], pairs.labels[rows]))

@@ -14,10 +14,10 @@ import torch
 from torch.utils.data import Dataset
 
 from src.datasets.residue_store import ESMResidueStore
-from src.reranking.candidates import _json_bytes, load_budget_lock, load_candidates
-from src.reranking.config import Config, load_config
+from src.reranking.candidates import _json_bytes, _read_window_part, load_budget_lock, load_candidates, window_cache_record
+from src.reranking.config import LEARNED_VARIANTS, WINDOW_VARIANTS, Config, load_config, window_policy
 from src.reranking.go_tokens import GoTokenBank, _FORMAT as TOKEN_BANK_FORMAT, _open_bank
-from src.reranking.protocol import SplitName, _read_json, _require
+from src.reranking.protocol import SplitName, _digest, _order_digest, _read_json, _require
 
 
 _COORDINATES = ("starts", "ends", "padded_ends", "valid_lengths")
@@ -43,8 +43,8 @@ class ProteinCandidates:
 class ModelInputs:
     """Frozen inputs for N candidate pairs, independent of the reranker variant."""
 
-    residue: torch.Tensor           # [N, W, Dp]
-    residue_mask: torch.Tensor      # [N, W]
+    residue: torch.Tensor           # [N, W, Dp] or [N, S, W, Dp]
+    residue_mask: torch.Tensor      # [N, W] or [N, S, W]
     go_tokens: torch.Tensor         # [N, 2, L, Dg]
     go_token_mask: torch.Tensor     # [N, 2, L]
     segment_present: torch.Tensor   # [N, 2]
@@ -86,11 +86,21 @@ class CandidateBatch:
             windows = self.window_indices[rows]
             go_ids = self.pairs.go_ids[rows]
             tokens = token_bank.lookup(go_ids.numpy())
+            residue, mask = gather_windows(self.window_bank, self.window_masks, windows)
             yield CandidateChunk(
-                ModelInputs(self.window_bank[windows], self.window_masks[windows], tokens.embeddings,
+                ModelInputs(residue, mask, tokens.embeddings,
                             tokens.token_mask, tokens.segment_present, self.raw_scores[rows]),
                 PairMetadata(self.pairs.protein_indices[rows], go_ids, self.pairs.ranks[rows], self.pairs.labels[rows]),
             )
+
+
+def gather_windows(bank: torch.Tensor, masks: torch.Tensor, indices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather packed windows and mask absent slots in a multi-window chunk."""
+    if indices.ndim == 1:
+        return bank.index_select(0, indices), masks.index_select(0, indices)
+    rows = indices.clamp_min(0).flatten()
+    return (bank.index_select(0, rows).unflatten(0, indices.shape),
+            masks.index_select(0, rows).unflatten(0, indices.shape) & (indices >= 0).unsqueeze(-1))
 
 
 def _token_compatible(cfg: Config, token_bank: GoTokenBank, saved: dict, width: int) -> None:
@@ -139,7 +149,7 @@ class CandidateDataset(Dataset):
 
     def __init__(self, cfg: Config, split: SplitName, token_bank: GoTokenBank) -> None:
         _require(split in ("train", "validation", "general"), f"Unsupported dataset split: {split}")
-        _require(cfg.variant in ("RA", "RB"), "The learned candidate dataset requires RA or RB")
+        _require(cfg.variant in LEARNED_VARIANTS, "Expected a learned candidate dataset")
         self.split = split
         lock_path = cfg.output.directory / cfg.output.run_id / "budget_lock.json"
         self.k, self.budget_sha256 = load_budget_lock(cfg, lock_path)
@@ -153,10 +163,16 @@ class CandidateDataset(Dataset):
         self._store_options = {"max_len": saved["max_len"], "overlap": saved["overlap"], "prefer_fp16": saved["fp16"]}
         self._store = None
         self._rows = []
+        self.window_selection = None
+        if cfg.variant in WINDOW_VARIANTS:
+            window_dir, receipt = window_cache_record(cfg, split, self.k)
+            self.window_selection = {"cache_id": window_dir.name, "complete_sha256": _digest(window_dir / "complete.json"),
+                                     "coverage": receipt["coverage"]}
         bank_ids = set(token_bank.go_ids)
         observed = set()
-        for shard in load_candidates(cfg, split, k=self.k, k_lock=lock_path if split == "general" else None,
-                                     include_targets=True, audit_general=split == "general"):
+        shards = load_candidates(cfg, split, k=self.k, k_lock=lock_path if split == "general" else None,
+                                 include_targets=True, audit_general=split == "general")
+        for i, shard in enumerate(shards):
             missing = set(shard.go_order) - bank_ids
             _require(not missing, f"{split} GO IDs missing from the shared token bank: {sorted(missing)[:10]}")
             _require(shard.split == split and shard.targets is not None, f"Missing audited {split} targets")
@@ -165,12 +181,24 @@ class CandidateDataset(Dataset):
                      and arrays["raw_scores"].dtype == np.float32
                      and all(arrays[name].dtype.kind in "iu" for name in _COLUMNS if name != "raw_scores"),
                      f"Invalid locked candidate columns in {split} shard starting {shard.protein_ids[:1]}")
+            derived = lengths = None
+            if self.window_selection is not None:
+                part = window_dir / f"part-{i:06d}"
+                derived, lengths, record = _read_window_part(part)
+                expected = (len(shard.protein_ids), self.k, window_policy(cfg)["windows_per_candidate"])
+                _require(derived.shape == expected and derived.dtype == np.int32
+                         and lengths.shape == (len(shard.protein_ids),) and lengths.dtype == np.int32
+                         and record["part"] == i and record["protein_order_sha256"] == _order_digest(shard.protein_ids)
+                         and receipt["parts"][part.name] == _digest(part / "shard.json"), "Window shard identity changed")
+                if derived.shape[-1] == 1:
+                    derived = derived[..., 0]
             for row, pid in enumerate(shard.protein_ids):
                 _require(pid not in observed, f"Duplicate protein in {split} candidate cache: {pid}")
                 observed.add(pid)
                 target = shard.targets[pid]
                 self._rows.append((pid, shard.padded_batch_length, {key: arr[row] for key, arr in arrays.items()},
-                                   frozenset(target["effective"]), frozenset(target["source"])))
+                                   frozenset(target["effective"]), frozenset(target["source"]),
+                                   None if derived is None else (derived[row], int(lengths[row]))))
         _require(bool(self._rows), f"No protein rows in the completed {split} cache")
 
     def __len__(self) -> int:
@@ -178,7 +206,7 @@ class CandidateDataset(Dataset):
 
     def __getitem__(self, index: int) -> ProteinCandidates:
         try:
-            pid, padded_length, row, refs, source_refs = self._rows[index]
+            pid, padded_length, row, refs, source_refs, selection = self._rows[index]
         except IndexError as error:
             raise IndexError(f"Protein row {index} is outside the {self.split} dataset ({len(self)} rows)") from error
         if self._store is None:
@@ -190,8 +218,20 @@ class CandidateDataset(Dataset):
         _require(residue.ndim == 2 and residue.shape[1] == self._residue_dim
                  and residue.shape[0] > 0 and residue.dtype == torch.float32,
                  f"Invalid frozen ESM residue tensor for protein {pid}")
-        bounds = np.column_stack([row[name] for name in _COORDINATES]).astype(np.int64, copy=False)
-        windows, mask, inverse = _window_bank(pid, residue, bounds, padded_length, self._window_width)
+        if selection is None:
+            bounds = np.column_stack([row[name] for name in _COORDINATES]).astype(np.int64, copy=False)
+            windows, mask, inverse = _window_bank(pid, residue, bounds, padded_length, self._window_width)
+        else:
+            starts, length = selection
+            _require(len(residue) == length, f"Derived window mask length differs from ESM for {pid}")
+            valid = starts >= 0
+            _require(valid.reshape(self.k, -1).any(axis=1).all(), f"No valid window for a candidate of {pid}")
+            start = starts[valid].astype(np.int64)
+            end = np.minimum(start + self._window_width, length)
+            bounds = np.column_stack((start, end, np.minimum(start + self._window_width, padded_length), end - start))
+            windows, mask, packed = _window_bank(pid, residue, bounds, padded_length, self._window_width)
+            inverse = torch.full(starts.shape, -1, dtype=torch.long)
+            inverse[torch.from_numpy(valid)] = packed
         return ProteinCandidates(
             pid, self.token_bank_path, torch.from_numpy(row["go_ids"]), torch.from_numpy(row["ranks"]),
             torch.from_numpy(row["raw_scores"]), torch.from_numpy(np.isin(row["go_ids"], list(refs))),
@@ -214,7 +254,8 @@ def collate(proteins: Sequence[ProteinCandidates], *, chunk_size: int) -> Candid
                      torch.cat([item.go_ids for item in proteins]), torch.cat([item.ranks for item in proteins]),
                      torch.cat([item.labels for item in proteins])),
         torch.cat([item.windows for item in proteins]), torch.cat([item.window_masks for item in proteins]),
-        torch.cat([item.window_indices + int(offset) for item, offset in zip(proteins, offsets)]),
+        torch.cat([torch.where(item.window_indices >= 0, item.window_indices + int(offset), item.window_indices)
+                   for item, offset in zip(proteins, offsets)]),
         torch.cat([item.raw_scores for item in proteins]), token_path, chunk_size,
     )
 

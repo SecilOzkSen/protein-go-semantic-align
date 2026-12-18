@@ -15,8 +15,9 @@ import numpy as np
 import torch
 
 from src.reranking.candidates import _atomic_json, _exclusive, _json_bytes
-from src.reranking.checkpoints import CheckpointRun, EpochState, prepare_checkpoint_run, restore_training, save_epoch
-from src.reranking.config import Config, load_config, resolve_variant
+from src.reranking.checkpoints import (CheckpointRun, EpochState, _legacy_window_fingerprints, prepare_checkpoint_run,
+                                       restore_training, save_epoch, window_reference)
+from src.reranking.config import LEARNED_VARIANTS, WINDOW_VARIANTS, Config, load_config, resolve_variant
 from src.reranking.dataset import CandidateBatch, CandidateDataset, collate
 from src.reranking.device_batches import DeviceTokenBank, stage_cuda_tokens
 from src.reranking.evaluate import evaluate_variant, open_cached_token_bank
@@ -29,6 +30,10 @@ from src.reranking.tracking import RunLogger
 
 _SELECTION = "benchmark_protein_fmax"
 _PAIRING_FORMAT = "mf-reranker-training-order-v1"
+_LEGACY_TRAINER_SHA256 = (
+    "91022c2a89a9417a02108b8630264da83c5b6869c5137e134d8cf65b77591e73",  # 870caf3
+    "36b327a5c053995f0270193ddb46ee1998fa4424e1ca844ae025b13a8a8a4066",  # 2f6a799
+)
 
 
 def _parameter_hash(model: WindowReranker) -> str:
@@ -58,19 +63,25 @@ def _initial_identity(context: CheckpointRun, model: WindowReranker, n_proteins:
 def _paired_record(context: CheckpointRun, initial: dict, history: tuple[dict, ...]) -> tuple[Path, dict]:
     """Compare metadata only. The peer's model and optimizer are never loaded."""
     run = context.run
-    peer = "RB" if run.variant == "RA" else "RA"
     file_name = "training_identity.json"
     path = run.directory / file_name
-    peer_path = run.directory.parent.parent / peer / run.directory.name / file_name
+    records = [(path, run.variant)]
+    compatible = [initial]
+    if run.variant in ("RA", "RB"):
+        peer = "RB" if run.variant == "RA" else "RA"
+        records.append((run.directory.parent.parent / peer / run.directory.name / file_name, peer))
+        legacy = hashlib.sha256(_json_bytes(_legacy_window_fingerprints(context.fingerprints))).hexdigest()
+        compatible.extend({**initial, "input_fingerprints_sha256": legacy, "trainer_source_sha256": sha}
+                          for sha in _LEGACY_TRAINER_SHA256)
     order = [row["candidate_order_sha256"] for row in history]
-    for existing, variant in ((path, run.variant), (peer_path, peer)):
+    for existing, variant in records:
         if not existing.exists():
             continue
         record = _read_json(existing)
         _require(record["format"] == _PAIRING_FORMAT and record["run_id"] == run.run_id
                  and record["variant"] == variant and record["seed"] == run.seed,
                  f"Unexpected paired training record: {existing}")
-        _require(record["initial"] == initial,
+        _require(record["initial"] in compatible,
                  f"Initial weights, order, or shared training inputs differ from {variant} seed {run.seed}")
         previous = record["candidate_order_sha256_by_epoch"]
         if variant == run.variant:
@@ -158,7 +169,7 @@ def _train_epoch(
 
 def fit(cfg: Config, seed: int, token_bank: GoTokenBank) -> EpochState:
     """Fit one YAML variant and seed, selecting checkpoints on validation Fmax."""
-    _require(cfg.variant in ("RA", "RB"), "R0 is an untrained baseline and cannot be fitted")
+    _require(cfg.variant in LEARNED_VARIANTS, "R0 is an untrained baseline and cannot be fitted")
     resolved = resolve_variant(cfg, cfg.variant)
     _require(cfg.bce.positive_weight is None, "The MF12 objective uses unweighted binary cross-entropy")
     context = prepare_checkpoint_run(cfg, seed, token_bank)
@@ -172,6 +183,12 @@ def fit(cfg: Config, seed: int, token_bank: GoTokenBank) -> EpochState:
     dims = context.fingerprints["input_dimensions"]
     model = WindowReranker(dims["d_h"], dims["d_g"], resolved)
     initial = _initial_identity(context, model, len(dataset))
+    reference = window_reference(cfg, seed) if cfg.variant in WINDOW_VARIANTS else None
+    epochs = reference["completed_epochs"] if reference is not None else cfg.optimizer.epochs
+    if reference is not None:
+        keys = ("parameter_sha256", "first_epoch_protein_order_sha256", "training_settings_sha256", "n_train_proteins", "k")
+        _require(all(initial[key] == reference["reference_initial"][key] for key in keys),
+                 "Window experiment does not match RA's initial weights, data order or training settings")
     model.to(cfg.runtime.device)
     params = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=cfg.optimizer.learning_rate, weight_decay=cfg.optimizer.weight_decay)
@@ -186,15 +203,20 @@ def fit(cfg: Config, seed: int, token_bank: GoTokenBank) -> EpochState:
 
     if state is not None:
         _require(state.selection_metric == _SELECTION, "Checkpoint selection metric differs from validation Fmax")
-        if state.next_epoch >= cfg.optimizer.epochs or state.patience_count >= cfg.optimizer.patience:
+        if state.next_epoch >= epochs or (reference is None and state.patience_count >= cfg.optimizer.patience):
             return state
     next_epoch, step = (state.next_epoch, state.global_step) if state is not None else (0, 0)
     device_tokens = stage_cuda_tokens(token_bank, next(model.parameters()).device)
     with RunLogger(cfg, seed, k=context.k, token_cache_id=token_bank.directory.name, resume_state=state,
                    generators=training["generators"]) as logger:
-        for epoch in range(next_epoch, cfg.optimizer.epochs):
+        for epoch in range(next_epoch, epochs):
             step, train_bce, order_hash = _train_epoch(cfg, model, optimizer, dataset, token_bank, sampler,
                                                       logger, step, device_tokens)
+            if reference is not None:
+                _require(order_hash == reference["candidate_order_sha256_by_epoch"][epoch],
+                         f"Training exposure differs from RA at epoch {epoch + 1}")
+                if epoch + 1 == epochs:
+                    _require(step == reference["global_step"], "Optimizer step budget differs from RA")
             optimizer.zero_grad(set_to_none=True)
             logger.log_validation_start(step=step, epoch=epoch)
             started = perf_counter()
@@ -217,7 +239,7 @@ def fit(cfg: Config, seed: int, token_bank: GoTokenBank) -> EpochState:
                 path, pairing = _paired_record(context, initial, history)
                 save_epoch(context, state, **training)
                 _atomic_json(path, pairing)
-            if state.patience_count >= cfg.optimizer.patience:
+            if reference is None and state.patience_count >= cfg.optimizer.patience:
                 break
     return state
 
@@ -225,12 +247,12 @@ def fit(cfg: Config, seed: int, token_bank: GoTokenBank) -> EpochState:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--variant", choices=("RA", "RB"), help="Override the YAML variant for this training run")
+    parser.add_argument("--variant", choices=LEARNED_VARIANTS, help="Override the YAML variant for this training run")
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--token-bank", type=Path, required=True, help="Completed MF09 token cache")
     args = parser.parse_args()
     cfg = load_config(args.config, variant=args.variant, skip_r0_tokens=True)
-    _require(cfg.variant in ("RA", "RB"), "R0 is an untrained baseline and cannot be fitted")
+    _require(cfg.variant in LEARNED_VARIANTS, "R0 is an untrained baseline and cannot be fitted")
     state = fit(cfg, args.seed, open_cached_token_bank(cfg, args.token_bank))
     print(json.dumps({"variant": cfg.variant, "seed": args.seed, "global_step": state.global_step,
                       "completed_epoch": state.completed_epoch, "best_epoch": state.best_epoch,
