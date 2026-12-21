@@ -371,6 +371,26 @@ def _plan(cfg: Config, variants: tuple[Variant, ...], seed: int | None) -> dict:
             "sources": {name: {"path": path, "present": path.exists()} for name, path in paths.items()}}
 
 
+def _check_ra_only_attention(cfg: Config, seed: int, bank: GoTokenBank) -> dict:
+    from time import perf_counter
+
+    from src.reranking.dataset import CandidateDataset, collate
+    from src.reranking.evaluate import _probe_window_readouts, check_window_reference
+
+    reference = check_window_reference(cfg, seed, bank)
+    control = _variant(cfg, "RA-K3")
+    started = perf_counter()
+    validation = CandidateDataset(cfg, "validation", bank)
+    rows = [validation[index] for index in range(min(cfg.optimizer.batch_size, len(validation)))]
+    batch = collate(rows, chunk_size=cfg.runtime.candidate_chunk_size)
+    validation_setup = perf_counter() - started
+    dims = _read_json(cfg.checkpoint.run_manifest)["architecture"]
+    probe = _probe_window_readouts(cfg, control, seed, bank, dims, batch,
+                                   reference["reference_initial"]["parameter_sha256"])
+    probe["validation_input_setup_seconds"] = validation_setup
+    return {**reference, "ra_k3_control": {"status": "skipped"}, "attention_probe": probe}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         "Use the same YAML for independent single-variant jobs after prepare. "
@@ -381,8 +401,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--variant", choices=(*_VARIANTS, *WINDOW_VARIANTS, "all"),
                         help="Variant selection; all retains R0, RA and RB")
     parser.add_argument("--seed", type=int, help="Limit learned jobs to one configured seed; R0 uses the screening seed")
+    parser.add_argument("--skip-ra-k3-control", action="store_true",
+                        help="Use only the completed RA reference for RA-K3-attn window-check")
     parser.add_argument("--experiment-lock", type=Path, help="Frozen record from --stage freeze; required for general")
     args = parser.parse_args(argv)
+    if args.skip_ra_k3_control and (args.stage != "window-check" or args.variant != WINDOW_ATTENTION):
+        parser.error("--skip-ra-k3-control requires --stage window-check --variant RA-K3-attn")
     if (args.stage == "general") != (args.experiment_lock is not None):
         parser.error("--experiment-lock is required for general and only accepted in that stage")
     window_compare = args.stage == "compare" and args.variant in WINDOW_VARIANTS
@@ -433,13 +457,20 @@ def main(argv: list[str] | None = None) -> int:
                 present = path.is_file()
                 if present:
                     report = window_reference(cfg, seed)
+                    if attention:
+                        skipped = report["ra_k3_control"].get("status") == "skipped"
+                        _require(skipped == args.skip_ra_k3_control, f"WIN04 control scope differs from {path}")
                 if not present or not attention:
                     check = check_attention_reference if attention else check_window_reference
+                    if args.skip_ra_k3_control:
+                        check = _check_ra_only_attention
                     report = check(cfg, seed, bank)
                 if not present:
                     _atomic_json(path, report)
                 if attention:
-                    print(f"[WIN04 PASS] {path} {json.dumps(report['ra_k3_control']['replay'], sort_keys=True)}", flush=True)
+                    replay = report["ra_replay"] if args.skip_ra_k3_control else report["ra_k3_control"]["replay"]
+                    scope = "RA only; RA-K3 control skipped" if args.skip_ra_k3_control else "RA and RA-K3"
+                    print(f"[WIN04 PASS] {path} ({scope}) {json.dumps(replay, sort_keys=True)}", flush=True)
                     print(f"[WIN04 PROBE] {json.dumps(report['attention_probe'], sort_keys=True)}", flush=True)
                 else:
                     print(f"[WIN01 PASS] {path} {json.dumps(report['ra_replay'], sort_keys=True)}", flush=True)

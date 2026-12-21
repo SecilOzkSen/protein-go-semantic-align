@@ -295,9 +295,16 @@ def compare_runs(cfg: Config, split: Split = "validation", *, window_variant: Va
     seeds = (seed if seed is not None else cfg.sweep.screening_seed,) if window_variant else cfg.sweep.seeds
     models = ("RA", window_variant) if window_variant else _MODELS
     comparisons = ((window_variant, "RA"),) if window_variant else _CONTRASTS
+    ra_only = False
     if window_variant == WINDOW_ATTENTION:
-        models = ("RA", "RA-K3", WINDOW_ATTENTION)
-        comparisons = ((WINDOW_ATTENTION, "RA-K3"), (WINDOW_ATTENTION, "RA"))
+        from src.reranking.checkpoints import window_reference, window_reference_path
+
+        attention = replace(cfg, variant=window_variant, resume=None)
+        if window_reference_path(attention, seeds[0]).is_file():
+            ra_only = window_reference(attention, seeds[0])["ra_k3_control"] == {"status": "skipped"}
+        if not ra_only:
+            models = ("RA", "RA-K3", WINDOW_ATTENTION)
+            comparisons = ((WINDOW_ATTENTION, "RA-K3"), (WINDOW_ATTENTION, "RA"))
     baseline_seed = cfg.sweep.screening_seed
     root = cfg.output.directory / cfg.output.run_id
     lock_path = root / "budget_lock.json"
@@ -365,6 +372,8 @@ def compare_runs(cfg: Config, split: Split = "validation", *, window_variant: Va
         decision = {"status": "descriptive_only", "comment": "General results are reported for held-out evaluation."}
     elif missing:
         decision = {"status": "pending", "comment": "The validation decision awaits all configured paired evaluations."}
+    elif ra_only:
+        decision = {"status": "descriptive_only", "comment": "RA-only pilot. The RA-K3 control was skipped, so the contrast includes both window count and aggregation."}
     elif window_variant == WINDOW_ATTENTION:
         positive = all(_meets(row["mean_delta"][_FMAX], practical) and row["paired_mean_fmax_ci"][0] > 0
                        for row in contrasts)

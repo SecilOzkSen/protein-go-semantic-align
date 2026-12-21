@@ -27,6 +27,7 @@ from src.reranking.config import load_config, resolve_variant
 from src.reranking.dataset import CandidateDataset
 from src.reranking.evaluate import (check_attention_reference, check_window_reference, evaluate_variant, open_cached_token_bank,
                                     prepare_validation_dataset)
+from src.reranking.main import main
 from src.reranking.model import WindowReranker
 from src.reranking.tracking import RunLogger
 
@@ -404,6 +405,8 @@ class PipelineTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "compatible.*window cache"):
                     candidates.window_cache_record(replace(selected, sweep=replace(selected.sweep, selection_seed=9)),
                                                    "validation", 4)
+                if variant == "RA-K3":
+                    self._check_ra_only_attention(cfg, env, yaml_path, bank, experiment)
                 log = self._cli(yaml_path, variant, env)
                 self.assertIn(f"[MF18 TRAIN] {variant}/{SEED} on cpu", log)
                 run = experiment / variant / f"seed_{SEED}"
@@ -427,6 +430,33 @@ class PipelineTests(unittest.TestCase):
                       f"coverage={stats}", flush=True)
             self._check_attention_extension(cfg, env, yaml_path, bank, experiment)
             self.assertEqual(before, {path: (protocol._digest(path), path.stat().st_mtime_ns) for path in before})
+
+    def _check_ra_only_attention(self, cfg, env, yaml_path, bank, experiment):
+        attention = replace(cfg, variant="RA-K3-attn")
+        path = window_reference_path(attention, SEED)
+        command = ["--config", str(yaml_path), "--variant", attention.variant, "--stage", "window-check", "--seed", str(SEED)]
+        self.assertFalse((experiment / "RA-K3" / f"seed_{SEED}").exists())
+        with redirect_stdout(StringIO()) as stdout:
+            self.assertEqual(main([*command, "--skip-ra-k3-control"]), 0)
+        self.assertIn("RA only; RA-K3 control skipped", stdout.getvalue())
+        reference = protocol._read_json(path)
+        self.assertTrue(reference["raw_replay"]["passed"] and reference["ra_replay"]["passed"])
+        self.assertEqual(reference["ra_k3_control"], {"status": "skipped"})
+        context = prepare_checkpoint_run(attention, SEED, bank)
+        self.assertEqual(context.fingerprints["window_reference"]["sha256"], protocol._digest(path))
+        report = compare_runs(attention, window_variant=attention.variant, seed=SEED)
+        self.assertEqual([row["model"] for row in report["missing"]], [attention.variant])
+        self.assertEqual(report["decision"]["primary_contrast"], "RA-K3-attn - RA")
+        self.assertIn(f"[MF18 TRAIN] {attention.variant}/{SEED} on cpu", self._cli(yaml_path, attention.variant, env))
+        self.assertFalse((experiment / "RA-K3" / f"seed_{SEED}").exists())
+        self.assertEqual(_load(context.run.directory / "last.pt", context)[1].global_step, reference["global_step"])
+        report = compare_runs(attention, window_variant=attention.variant, seed=SEED)
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual(report["decision"]["status"], "descriptive_only")
+        self.assertEqual([row["contrast"] for row in report["contrasts"]], ["RA-K3-attn - RA"])
+        # The same temporary fixture also exercises the matched-control path below.
+        context.run.directory.parent.rename(experiment / "RA-K3-attn.ra-only-fixture")
+        path.unlink()
 
     def _check_attention_extension(self, cfg, env, yaml_path, bank, experiment):
         attention = replace(cfg, variant="RA-K3-attn")

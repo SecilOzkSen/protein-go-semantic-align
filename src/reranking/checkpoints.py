@@ -227,10 +227,11 @@ def window_reference(cfg: Config, seed: int) -> dict:
              and reference["replay_code"] in compatible, "The checked RA/RAW reference or replay code changed")
     if cfg.variant == WINDOW_ATTENTION:
         control = reference["ra_k3_control"]
-        sources = window_reference_sources(cfg, seed, "RA-K3")
-        _require(control["replay"]["passed"] is True
-                 and control["files"] == {key: _digest(source) for key, source in sources.items()},
-                 "The checked RA-K3 control changed")
+        if control != {"status": "skipped"}:
+            sources = window_reference_sources(cfg, seed, "RA-K3")
+            _require(control["replay"]["passed"] is True
+                     and control["files"] == {key: _digest(source) for key, source in sources.items()},
+                     "The checked RA-K3 control changed")
     return reference
 
 
