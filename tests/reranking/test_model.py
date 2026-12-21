@@ -23,6 +23,7 @@ RA = ResolvedVariant("RA", "mean", "fixture", (), Model(hidden_dim=2, dropout=0.
 RB = replace(RA, variant="RB", pooling="attention")
 RRAN = replace(RA, variant="RRan")
 K3 = replace(RA, variant="RA-K3")
+K3_ATTN = replace(K3, variant="RA-K3-attn", window_aggregation="go_attention")
 # Float32 dot products, softmax, and multi-chunk gradient sums round at different points.
 READOUT_TOL = {"atol": 1e-6, "rtol": 1e-6}
 GRAD_TOL = {"atol": 2e-7, "rtol": 1e-5}
@@ -70,6 +71,87 @@ class ReadoutTests(unittest.TestCase):
             self.ra = WindowReranker(2, 2, RA).eval()
             self.rb = WindowReranker(2, 2, RB).eval()
         self.rb.load_state_dict(_controlled_state(self.ra), strict=True)
+
+    def test_legacy_logits_match_pre_win04_recordings(self):
+        # Recorded from 2f084d3, torch 2.6.0, seed 42, dropout disabled.
+        expected = {
+            "RA": ([-.009875372052192688, .23801225423812866, .19466155767440796],
+                   [-.01031494140625, .2373046875, .1943359375]),
+            "RB": ([-.009516119956970215, .23801225423812866, .19466155767440796],
+                   [-.00933837890625, .2373046875, .1943359375]),
+            "RA-K3": ([.023122727870941162, .22548824548721313, .19466155767440796],
+                      [.0228271484375, .224609375, .1943359375]),
+        }
+        expected["RRan"] = expected["RA"]
+        residues = (torch.arange(81).reshape(3, 3, 3, 3).float() - 37) / 13
+        windows = torch.tensor([[[1, 1, 1], [1, 1, 0], [0, 0, 0]], [[1, 0, 0], [1, 1, 1], [1, 1, 0]],
+                                [[1, 1, 0], [0, 0, 0], [0, 0, 0]]], dtype=torch.bool)
+        tokens = (torch.arange(36).reshape(3, 2, 2, 3).float() - 16) / 9
+        inputs = ModelInputs(residues, windows, tokens,
+                            torch.tensor([[[1, 1], [0, 0]], [[1, 0], [1, 1]], [[1, 1], [1, 1]]], dtype=torch.bool),
+                            torch.tensor([[1, 0], [1, 1], [1, 1]], dtype=torch.bool), torch.tensor([.15, -.25, .7]))
+        for run in (RA, RB, RRAN, K3):
+            with self.subTest(variant=run.variant), torch.random.fork_rng(devices=[]):
+                torch.manual_seed(SEED)
+                model = WindowReranker(3, 3, replace(run, model=Model(4, 0.))).eval()
+                row = inputs if run == K3 else replace(inputs, residue=residues[:, 0], residue_mask=windows[:, 0])
+                for amp, golden in zip((False, True), expected[run.variant]):
+                    with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+                        actual = model(row).float()
+                    torch.testing.assert_close(actual, torch.tensor(golden), atol=1e-6, rtol=0)
+
+    def test_one_valid_window_matches_ra_and_uniform_window_attention_matches_mean(self):
+        attention = WindowReranker(2, 2, K3_ATTN).eval()
+        mean = WindowReranker(2, 2, K3).eval()
+        for model in (attention, mean):
+            model.load_state_dict(self.ra.state_dict(), strict=True)
+        row = _inputs()
+        residues = torch.stack((row.residue, row.residue + 5), dim=1)
+        valid = torch.stack((row.residue_mask, torch.zeros_like(row.residue_mask)), dim=1)
+        one = replace(row, residue=residues, residue_mask=valid)
+        torch.testing.assert_close(_score_and_features(attention, one)[0], _score_and_features(self.ra, row)[0], **READOUT_TOL)
+        # Zero queries make every valid window's attention score equal.
+        uniform = replace(one, residue_mask=torch.stack((row.residue_mask, row.residue_mask), dim=1),
+                          go_tokens=torch.zeros_like(row.go_tokens))
+        actual, features = _score_and_features(attention, uniform)
+        expected, expected_features = _score_and_features(mean, uniform)
+        torch.testing.assert_close(actual, expected, **READOUT_TOL)
+        torch.testing.assert_close(features, expected_features, **READOUT_TOL)
+        self.assertEqual([(n, p.numel()) for n, p in attention.named_parameters()],
+                         [(n, p.numel()) for n, p in mean.named_parameters()])
+
+    def test_window_attention_uses_distinct_go_token_queries_and_masks(self):
+        model = WindowReranker(2, 2, K3_ATTN).eval()
+        model.load_state_dict(self.ra.state_dict(), strict=True)
+        row = _inputs()
+        component = math.sqrt(2) * math.log(3)
+        tokens = row.go_tokens.clone()
+        tokens[0, 0] = torch.tensor([[component, 0.], [-component, 0.]])
+        row = replace(row, go_tokens=tokens, go_token_mask=torch.ones_like(row.go_token_mask),
+                      residue=torch.tensor([[[[0., 0.], [9., 9.]], [[1., 0.], [-9., 9.]], [[9., 9.], [9., 9.]]]]),
+                      residue_mask=torch.tensor([[[True, False], [True, False], [False, False]]]))
+        with patch.object(torch, "bmm", wraps=torch.bmm) as multiply:
+            logits, features = _score_and_features(model, row)
+        weights, values = multiply.call_args.args
+        torch.testing.assert_close(weights[0, :2], torch.tensor([[.25, .75, 0.], [.75, .25, 0.]]), **READOUT_TOL)
+        torch.testing.assert_close(values[0], torch.tensor([[0., 0.], [1., 0.], [0., 0.]]), **READOUT_TOL)
+        torch.testing.assert_close(features[0, [2, 4]], torch.tensor([.5, .25 * component]), **READOUT_TOL)
+        torch.testing.assert_close(logits, torch.tensor([1.75]), **READOUT_TOL)
+        changed = replace(row, residue=row.residue.masked_fill(~row.residue_mask.unsqueeze(-1), -123.),
+                          go_tokens=tokens.masked_fill(~row.segment_present[:, :, None, None], 123.))
+        torch.testing.assert_close(_score_and_features(model, changed)[0], logits, atol=0, rtol=0)
+        masked = replace(row, go_token_mask=torch.tensor([[[True, False], [True, True]]]))
+        modified = replace(masked, go_tokens=tokens.masked_fill(~masked.go_token_mask.unsqueeze(-1), -123.))
+        torch.testing.assert_close(_score_and_features(model, modified)[0], _score_and_features(model, masked)[0], atol=0, rtol=0)
+        residues, mask = row.residue.clone(), row.residue_mask.clone()
+        residues[0, 2, 0] = torch.tensor([-1., 0.])
+        mask[0, 2, 0] = True
+        with patch.object(torch, "bmm", wraps=torch.bmm) as multiply:
+            model(replace(row, residue=residues, residue_mask=mask))
+        torch.testing.assert_close(multiply.call_args.args[0][0, :2],
+                                   torch.tensor([[3., 9., 1.], [3., 1., 9.]]) / 13, **READOUT_TOL)
+        with self.assertRaisesRegex(ValueError, "at least one valid residue"):
+            model(replace(row, residue_mask=torch.zeros_like(row.residue_mask)))
 
     def test_shared_parameter_layout_accepts_the_same_state_dict(self):
         ra = dict(self.ra.named_parameters())
@@ -213,9 +295,9 @@ def _training_inputs():
 class ChunkedBackwardTests(unittest.TestCase):
     def test_production_chunked_backward_matches_full_batch_for_both_variants(self):
         proteins, bank = _training_inputs()
-        for variant in (RA, RB, K3):
+        for variant in (RA, RB, K3, K3_ATTN):
             with self.subTest(variant=variant.variant):
-                rows = proteins if variant != K3 else [replace(row, window_indices=torch.tensor([[0, 1, -1],
+                rows = proteins if variant not in (K3, K3_ATTN) else [replace(row, window_indices=torch.tensor([[0, 1, -1],
                                                                                                   [0, -1, -1],
                                                                                                   [1, 0, -1]])) for row in proteins]
                 self._check_chunked_backward(rows, bank, variant)

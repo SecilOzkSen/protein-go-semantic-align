@@ -14,10 +14,13 @@ from typing import Any, Literal, Optional, Union, get_args, get_origin, get_type
 import yaml
 
 
-Variant = Literal["R0", "RA", "RB", "RRan", "RA-K3"]
+Variant = Literal["R0", "RA", "RB", "RRan", "RA-K3", "RA-K3-attn"]
 Pooling = Literal["bypass", "mean", "attention"]
+WindowAggregation = Literal["mean", "go_attention"]
 ORIGINAL_VARIANTS = ("R0", "RA", "RB")
-WINDOW_VARIANTS = ("RRan", "RA-K3")
+WINDOW_ATTENTION = "RA-K3-attn"
+THREE_WINDOW_VARIANTS = ("RA-K3", WINDOW_ATTENTION)
+WINDOW_VARIANTS = ("RRan", *THREE_WINDOW_VARIANTS)
 LEARNED_VARIANTS = (*ORIGINAL_VARIANTS[1:], *WINDOW_VARIANTS)
 _POOLING: dict[Variant, Pooling] = {"R0": "bypass", "RB": "attention",
                                    **dict.fromkeys(("RA", *WINDOW_VARIANTS), "mean")}
@@ -156,7 +159,7 @@ class Output:
 @dataclass(frozen=True)
 class Resume:
     checkpoint: Path
-    variant: Literal["RA", "RB", "RRan", "RA-K3"]
+    variant: Literal["RA", "RB", "RRan", "RA-K3", "RA-K3-attn"]
     seed: int
     run_id: str
 
@@ -201,16 +204,20 @@ class ResolvedVariant:
     tokens: Optional[Tokens]
     bce: Optional[BCE]
     optimizer: Optional[Optimizer]
+    window_aggregation: WindowAggregation = "mean"
 
 
 def window_policy(cfg: Config) -> dict:
     """Describe the readout and the independently seeded window selection."""
     random = cfg.variant == "RRan"
-    count = 3 if cfg.variant == "RA-K3" else 1
-    return {"policy": "score_blind_length_matched" if random else "go_responsibility",
-            "windows_per_candidate": count,
-            "selection_seed": cfg.sweep.selection_seed if cfg.variant in WINDOW_VARIANTS else None,
-            "pooling": "equal_projected_window_means_overlap_retained_v1" if count > 1 else "single_window_v1"}
+    count = 3 if cfg.variant in THREE_WINDOW_VARIANTS else 1
+    policy = {"policy": "score_blind_length_matched" if random else "go_responsibility",
+              "windows_per_candidate": count,
+              "selection_seed": cfg.sweep.selection_seed if cfg.variant in WINDOW_VARIANTS else None,
+              "pooling": "equal_projected_window_means_overlap_retained_v1" if count > 1 else "single_window_v1"}
+    if cfg.variant == WINDOW_ATTENTION:
+        policy.update(aggregation="go_attention", pooling="go_token_attention_projected_window_means_overlap_retained_v1")
+    return policy
 
 
 class _StrictLoader(yaml.SafeLoader):
@@ -357,7 +364,8 @@ def resolve_variant(cfg: Config, variant: Variant) -> ResolvedVariant:
                      resume.checkpoint if resume and resume.seed == seed else None) for seed in cfg.sweep.seeds)
     return ResolvedVariant(variant, _POOLING[variant], _candidate_cache_id(cfg), runs,
                            cfg.model if learned else None, cfg.tokens if learned else None,
-                           cfg.bce if learned else None, cfg.optimizer if learned else None)
+                           cfg.bce if learned else None, cfg.optimizer if learned else None,
+                           "go_attention" if variant == WINDOW_ATTENTION else "mean")
 
 
 def load_config(

@@ -10,7 +10,8 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from src.reranking.config import ORIGINAL_VARIANTS, WINDOW_VARIANTS, Config, Run, Variant, load_config, resolve_variant, window_policy
+from src.reranking.config import (ORIGINAL_VARIANTS, WINDOW_ATTENTION, WINDOW_VARIANTS, Config, Run, Variant,
+                                  load_config, resolve_variant, window_policy)
 from src.reranking.protocol import _digest, _read_json, _require
 
 if TYPE_CHECKING:
@@ -418,18 +419,30 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.stage == "window-check":
             from src.reranking.candidates import _atomic_json
-            from src.reranking.checkpoints import window_reference_path
-            from src.reranking.evaluate import check_window_reference
+            from src.reranking.checkpoints import window_reference, window_reference_path
+            from src.reranking.evaluate import check_attention_reference, check_window_reference
 
-            _require(len(variants) == 1 and variants[0] in ("RA", *WINDOW_VARIANTS), "Choose RA, RRan or RA-K3 for window-check")
+            _require(len(variants) == 1 and variants[0] in ("RA", *WINDOW_VARIANTS), "Choose RA or a window variant for window-check")
             seed = cfg.sweep.screening_seed if args.seed is None else args.seed
             budget = _budget(cfg)
             bank = _prepared_bank(cfg, budget)
-            with _stage_lock(cfg, Path(f"window-check.{seed}")):
-                report = check_window_reference(cfg, seed, bank)
-                path = window_reference_path(cfg, seed)
-                _atomic_json(path, report)
-                print(f"[WIN01 PASS] {path} {json.dumps(report['ra_replay'], sort_keys=True)}", flush=True)
+            path = window_reference_path(cfg, seed)
+            attention = cfg.variant == WINDOW_ATTENTION
+            lock_name = f"window-check.{WINDOW_ATTENTION}.{seed}" if attention else f"window-check.{seed}"
+            with _stage_lock(cfg, Path(lock_name)):
+                present = path.is_file()
+                if present:
+                    report = window_reference(cfg, seed)
+                if not present or not attention:
+                    check = check_attention_reference if attention else check_window_reference
+                    report = check(cfg, seed, bank)
+                if not present:
+                    _atomic_json(path, report)
+                if attention:
+                    print(f"[WIN04 PASS] {path} {json.dumps(report['ra_k3_control']['replay'], sort_keys=True)}", flush=True)
+                    print(f"[WIN04 PROBE] {json.dumps(report['attention_probe'], sort_keys=True)}", flush=True)
+                else:
+                    print(f"[WIN01 PASS] {path} {json.dumps(report['ra_replay'], sort_keys=True)}", flush=True)
             return 0
         if args.stage == "compare":
             return _comparison(cfg, "validation", args.seed)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 import hashlib
 import inspect
@@ -16,7 +16,7 @@ from typing import Iterator, Mapping
 
 import numpy as np
 
-from src.reranking.config import WINDOW_VARIANTS, Config, resolve_variant, window_policy
+from src.reranking.config import WINDOW_ATTENTION, WINDOW_VARIANTS, Config, resolve_variant, window_policy
 from src.reranking.protocol import Protocol, SplitName, _digest, _order_digest, _read_json, _require, build_protocol
 
 
@@ -408,7 +408,9 @@ def _window_cache_spec(cfg: Config, split: SplitName, k: int) -> tuple[Path, dic
              and k == cfg.sweep.window_candidate_k, "Window experiments require their locked development GO budget")
     base = _cache_path(cfg, split)
     source = _read_json(base / "manifest.json")["identity"]
-    policy = window_policy(cfg)
+    # WIN04 changes the model readout, while the selection artifact is the RA-K3 plan.
+    selection = replace(cfg, variant="RA-K3", resume=None) if cfg.variant == WINDOW_ATTENTION else cfg
+    policy = window_policy(selection)
     identity = {"format": "mf-window-starts-v1", "split": split, "k": k, **policy,
                 "numpy": np.__version__,
                 "candidate_cache_id": _cache_id(cfg), "candidate_manifest_sha256": _digest(base / "manifest.json"),
@@ -476,7 +478,8 @@ def _read_window_part(path: Path) -> tuple[np.ndarray, np.ndarray, dict]:
 def window_cache_record(cfg: Config, split: SplitName, k: int) -> tuple[Path, dict]:
     """Authenticate the derived cache against the original candidate manifest and policy."""
     directory, identity = _window_cache_spec(cfg, split, k)
-    _require((directory / "complete.json").is_file(), f"Prepare the compatible {cfg.variant} {split} window cache: {directory}")
+    selection = "RA-K3" if cfg.variant == WINDOW_ATTENTION else cfg.variant
+    _require((directory / "complete.json").is_file(), f"Prepare the compatible {selection} {split} window cache: {directory}")
     manifest = directory / "manifest.json"
     record = _read_json(directory / "complete.json")
     _require(_read_json(manifest) == identity and record["manifest_sha256"] == _digest(manifest),
@@ -494,6 +497,12 @@ def prepare_window_cache(cfg: Config, split: SplitName, k: int) -> Path:
     from src.reranking.retriever import load_frozen
     from src.reranking.windows import random_starts, replay_ranked_windows
     from src.training.collate import ContrastiveEmbCollator
+
+    if cfg.variant == WINDOW_ATTENTION:
+        directory, receipt = window_cache_record(cfg, split, k)
+        for part in receipt["parts"]:
+            _read_window_part(directory / part)
+        return directory
 
     directory, identity = _window_cache_spec(cfg, split, k)
     directory.mkdir(parents=True, exist_ok=True)

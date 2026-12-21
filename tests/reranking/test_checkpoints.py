@@ -9,7 +9,7 @@ from unittest.mock import patch
 import torch
 
 from src.reranking.checkpoints import (CheckpointRun, EpochState, _contract, _legacy_window_fingerprints, _load,
-                                       restore_training, save_epoch)
+                                       _pre_win04_fingerprints, restore_training, save_epoch)
 from src.reranking.config import Model, ResolvedVariant, Run
 from src.reranking.model import WindowReranker
 
@@ -68,3 +68,31 @@ class CheckpointIdentityTests(unittest.TestCase):
                         restore_training(context, model=receiver, optimizer=torch.optim.AdamW(receiver.parameters()),
                                          scheduler=None)
                     self.assertFalse((target.directory / "last.pt").exists())
+
+    def test_pre_win04_checkpoints_restore_optimizer_and_reject_attention_variant(self):
+        with TemporaryDirectory(prefix="win04-resume-") as temporary, torch.random.fork_rng(devices=[]):
+            for variant in ("RA", "RB", "RRan", "RA-K3"):
+                with self.subTest(variant=variant):
+                    run = Run(variant, 42, "fixture", Path(temporary) / variant, None)
+                    pooling = "attention" if variant == "RB" else "mean"
+                    resolved = ResolvedVariant(variant, pooling, "fixture", (run,), Model(2, 0.), None, None, None)
+                    model = WindowReranker(2, 2, resolved)
+                    optimizer = torch.optim.AdamW(model.parameters())
+                    sum(p.square().sum() for p in model.parameters()).backward()
+                    optimizer.step()
+                    fingerprints = {"input_dimensions": {"d_h": 2, "d_g": 2}, "code": {"model.py": "current"}}
+                    settings = {"model": {"hidden_dim": 2, "dropout": 0.}}
+                    legacy = CheckpointRun(run, pooling, 4, settings, _pre_win04_fingerprints(fingerprints), ())
+                    state = EpochState(0, 1, "benchmark_protein_fmax", 0, .5, .4, 0, ({"epoch": 0},))
+                    path = save_epoch(legacy, state, model=model, optimizer=optimizer, scheduler=None)
+                    current = replace(legacy, run=replace(run, resume_checkpoint=path), fingerprints=fingerprints)
+                    restored = WindowReranker(2, 2, resolved)
+                    active = torch.optim.AdamW(restored.parameters())
+                    self.assertEqual(restore_training(current, model=restored, optimizer=active, scheduler=None), state)
+                    for name, tensor in model.state_dict().items():
+                        torch.testing.assert_close(restored.state_dict()[name], tensor, atol=0, rtol=0)
+                    for recovered, saved in zip(active.state.values(), optimizer.state.values()):
+                        for key in saved:
+                            torch.testing.assert_close(recovered[key], saved[key], atol=0, rtol=0)
+                    with self.assertRaisesRegex(ValueError, "identity differs in.*variant"):
+                        _load(path, replace(current, run=replace(current.run, variant="RA-K3-attn")))

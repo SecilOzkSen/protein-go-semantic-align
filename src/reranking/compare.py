@@ -16,7 +16,7 @@ from src.mzsgo_fa_benchmark import evaluate_mzsgo_generic as benchmark
 from src.reranking import metrics
 from src.reranking.baseline import _meets
 from src.reranking.candidates import BUDGET_LOCK_FORMAT, _budget_rule, _exclusive, _top_columns, _write_json
-from src.reranking.config import WINDOW_VARIANTS, Config, Variant, load_config, resolve_variant, window_policy
+from src.reranking.config import WINDOW_ATTENTION, WINDOW_VARIANTS, Config, Variant, load_config, resolve_variant, window_policy
 from src.reranking.protocol import _digest, _order_digest, _read_json, _require
 
 
@@ -295,6 +295,9 @@ def compare_runs(cfg: Config, split: Split = "validation", *, window_variant: Va
     seeds = (seed if seed is not None else cfg.sweep.screening_seed,) if window_variant else cfg.sweep.seeds
     models = ("RA", window_variant) if window_variant else _MODELS
     comparisons = ((window_variant, "RA"),) if window_variant else _CONTRASTS
+    if window_variant == WINDOW_ATTENTION:
+        models = ("RA", "RA-K3", WINDOW_ATTENTION)
+        comparisons = ((WINDOW_ATTENTION, "RA-K3"), (WINDOW_ATTENTION, "RA"))
     baseline_seed = cfg.sweep.screening_seed
     root = cfg.output.directory / cfg.output.run_id
     lock_path = root / "budget_lock.json"
@@ -362,6 +365,12 @@ def compare_runs(cfg: Config, split: Split = "validation", *, window_variant: Va
         decision = {"status": "descriptive_only", "comment": "General results are reported for held-out evaluation."}
     elif missing:
         decision = {"status": "pending", "comment": "The validation decision awaits all configured paired evaluations."}
+    elif window_variant == WINDOW_ATTENTION:
+        positive = all(_meets(row["mean_delta"][_FMAX], practical) and row["paired_mean_fmax_ci"][0] > 0
+                       for row in contrasts)
+        decision = {"status": "positive_pilot_signal" if positive else "inconclusive",
+                    "comment": ("Both matched validation gains meet the practical threshold with directional intervals."
+                                if positive else "The single-seed validation evidence is inconclusive.")}
     elif window_variant:
         decision = {"status": "descriptive_only", "comment": "This comparison uses one matched validation seed."}
     else:

@@ -25,6 +25,9 @@ class WindowReranker(nn.Module):
 
         width = run.model.hidden_dim
         self.pooling = run.pooling
+        self.window_aggregation = run.window_aggregation
+        if self.window_aggregation == "go_attention" and self.pooling != "mean":
+            raise ValueError("GO window attention requires mean residue pooling")
         self.residue_projection = nn.Linear(residue_dim, width)
         self.go_projection = nn.Linear(go_dim, width)
         self.head = nn.Sequential(
@@ -40,6 +43,8 @@ class WindowReranker(nn.Module):
         window_mask, token_mask = inputs.residue_mask, inputs.go_token_mask
         present, raw = inputs.segment_present, inputs.raw_scores
         multi = residue.ndim == 4
+        if self.window_aggregation == "go_attention" and not multi:
+            raise ValueError("GO window attention requires a separate window axis")
         if (residue.ndim not in (3, 4) or (multi and self.pooling != "mean")
                 or go.ndim != 4 or residue.shape[0] == 0 or go.shape[2] == 0
                 or go.shape[:2] != (residue.shape[0], 2) or raw.shape != (residue.shape[0],)
@@ -68,9 +73,15 @@ class WindowReranker(nn.Module):
             if self.pooling == "mean":
                 lengths = window_mask.sum(dim=-1, keepdim=True)
                 context = values.sum(dim=-2) / lengths.clamp_min(1)
-                if multi:
-                    context = context.sum(dim=1) / (lengths > 0).sum(dim=1)
-                context = context.unsqueeze(1).expand_as(queries)
+                if self.window_aggregation == "go_attention":
+                    valid_windows = lengths.squeeze(-1) > 0
+                    scores = torch.bmm(queries.to(read_dtype), context.transpose(1, 2)) / math.sqrt(h.shape[-1])
+                    attention = scores.masked_fill(~valid_windows.unsqueeze(1), -torch.inf).softmax(dim=-1)
+                    context = torch.bmm(attention, context)
+                else:
+                    if multi:
+                        context = context.sum(dim=1) / (lengths > 0).sum(dim=1)
+                    context = context.unsqueeze(1).expand_as(queries)
             else:
                 scores = torch.bmm(queries.to(read_dtype), values.transpose(1, 2)) / math.sqrt(h.shape[-1])
                 attention = scores.masked_fill(~window_mask.unsqueeze(1), -torch.inf).softmax(dim=-1)

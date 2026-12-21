@@ -21,11 +21,11 @@ import torch
 import yaml
 
 from src.reranking import candidates, go_tokens, protocol, windows
-from src.reranking.checkpoints import _load, prepare_checkpoint_run, window_reference_path
+from src.reranking.checkpoints import _PRE_WIN04_REPLAYS, _load, prepare_checkpoint_run, window_reference_path
 from src.reranking.compare import compare_runs
 from src.reranking.config import load_config, resolve_variant
 from src.reranking.dataset import CandidateDataset
-from src.reranking.evaluate import (check_window_reference, evaluate_variant, open_cached_token_bank,
+from src.reranking.evaluate import (check_attention_reference, check_window_reference, evaluate_variant, open_cached_token_bank,
                                     prepare_validation_dataset)
 from src.reranking.model import WindowReranker
 from src.reranking.tracking import RunLogger
@@ -223,13 +223,15 @@ class PipelineTests(unittest.TestCase):
             events = (logger.directory / "metrics.jsonl").read_text().splitlines()
             self.assertEqual([json.loads(line)["trainer_step"] for line in events], [25, 500, 1000])
 
-    def _cli(self, config, variant, env):
+    def _cli(self, config, variant, env, *, stage="validation", seed=None):
         command = [sys.executable, "-B", "-u", "-m", "src.reranking.main", "--config", str(config),
-                   "--stage", "validation", "--variant", variant]
+                   "--stage", stage, "--variant", variant]
+        if seed is not None:
+            command.extend(("--seed", str(seed)))
         timeout = int(env.get("MF21_CLI_TIMEOUT_SECONDS", "300"))
         self.assertGreater(timeout, 0, "MF21_CLI_TIMEOUT_SECONDS must be positive")
         start = monotonic()
-        print(f"[MF21] Starting synthetic CPU validation for {variant} (timeout {timeout}s)", flush=True)
+        print(f"[MF21] Starting synthetic CPU {stage} for {variant} (timeout {timeout}s)", flush=True)
         try:
             # Allow posix_spawn on macOS after the parent imports torch.
             run = subprocess.run(command, env=env, capture_output=True, text=True, timeout=timeout,
@@ -374,6 +376,8 @@ class PipelineTests(unittest.TestCase):
             bank = open_cached_token_bank(cfg, token_bank)
             reference = check_window_reference(cfg, SEED, bank)
             self.assertEqual(reference["ra_replay"]["max_absolute_logit_difference"], 0.)
+            # The existing train/compare paths must authenticate the archived replay without rewriting it.
+            reference["replay_code"] = _PRE_WIN04_REPLAYS[-1]
             candidates._atomic_json(window_reference_path(cfg, SEED), reference)
             ra = CandidateDataset(cfg, "validation", bank)
             for variant in ("RRan", "RA-K3"):
@@ -421,7 +425,50 @@ class PipelineTests(unittest.TestCase):
                 print(f"[WIN01 FIXTURE PASS] {variant}/{SEED} K=4 steps={reference['global_step']} "
                       f"RA replay max_abs_diff={reference['ra_replay']['max_absolute_logit_difference']} "
                       f"coverage={stats}", flush=True)
+            self._check_attention_extension(cfg, env, yaml_path, bank, experiment)
             self.assertEqual(before, {path: (protocol._digest(path), path.stat().st_mtime_ns) for path in before})
+
+    def _check_attention_extension(self, cfg, env, yaml_path, bank, experiment):
+        attention = replace(cfg, variant="RA-K3-attn")
+        control = replace(cfg, variant="RA-K3")
+        watched = [window_reference_path(cfg, SEED)]
+        for split in ("train", "validation"):
+            old, receipt = candidates.window_cache_record(control, split, 4)
+            self.assertEqual(candidates.prepare_window_cache(attention, split, 4), old)
+            watched += [old / "manifest.json", old / "complete.json"]
+            watched += [old / part / "windows.npz" for part in receipt["parts"]]
+        for variant in ("RA", "RA-K3"):
+            run = experiment / variant / f"seed_{SEED}"
+            watched += [run / name for name in ("best.pt", "last.pt", "training_identity.json")]
+            watched += list((run / "evaluation" / "validation" / variant).iterdir())
+        old_files = {path: (protocol._digest(path), path.stat().st_mtime_ns) for path in watched}
+        self.assertIn("[WIN01 COVERAGE] RA-K3-attn validation", self._cli(yaml_path, attention.variant, env, stage="prepare"))
+        for original, linked in zip(CandidateDataset(control, "validation", bank),
+                                    CandidateDataset(attention, "validation", bank)):
+            for field in ("go_ids", "raw_scores", "windows", "window_indices", "window_masks"):
+                torch.testing.assert_close(getattr(linked, field), getattr(original, field), atol=0, rtol=0)
+            self.assertEqual(linked.token_bank_path, original.token_bank_path)
+        reference = check_attention_reference(attention, SEED, bank)
+        self.assertEqual(reference["ra_k3_control"]["replay"]["max_absolute_logit_difference"], 0.)
+        self.assertTrue(reference["raw_replay"]["passed"])
+        self.assertEqual(set(reference["attention_probe"]["repeats"]), {"RA-K3", "RA-K3-attn"})
+        candidates._atomic_json(window_reference_path(attention, SEED), reference)
+        self.assertIn("[WIN04 PASS]", self._cli(yaml_path, attention.variant, env, stage="window-check", seed=SEED))
+        log = self._cli(yaml_path, attention.variant, env)
+        self.assertIn(f"[MF18 TRAIN] RA-K3-attn/{SEED} on cpu", log)
+        run = experiment / attention.variant / f"seed_{SEED}"
+        context = prepare_checkpoint_run(attention, SEED, bank)
+        self.assertEqual(_load(run / "last.pt", context)[1].global_step, reference["global_step"])
+        changed = {**context.fingerprints, "windows": {**context.fingerprints["windows"], "aggregation": "mean"}}
+        with self.assertRaisesRegex(ValueError, "identity differs in.*fingerprints"):
+            _load(run / "last.pt", replace(context, fingerprints=changed))
+        report = compare_runs(attention, window_variant=attention.variant, seed=SEED)
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual([row["contrast"] for row in report["contrasts"]], ["RA-K3-attn - RA-K3", "RA-K3-attn - RA"])
+        self.assertIn("comparison.validation.RA-K3-attn.seed_42.json",
+                      self._cli(yaml_path, attention.variant, env, stage="compare", seed=SEED))
+        self.assertEqual(old_files, {path: (protocol._digest(path), path.stat().st_mtime_ns) for path in watched})
+        print(f"[WIN04 FIXTURE PASS] RA-K3 replay max_abs_diff=0.0; shared cache; {reference['attention_probe']}", flush=True)
 
     def _check_validation_reuse(self, cfg, bank):
         with torch.random.fork_rng(devices=[]):

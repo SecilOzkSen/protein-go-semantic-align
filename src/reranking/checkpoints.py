@@ -13,7 +13,7 @@ import torch
 
 from src.ablations.b3_frequency_infonce.checkpoints import atomic_alias, atomic_torch_save, capture_rng, restore_rng
 from src.reranking.candidates import _cache_path, _complete_parts, _exclusive, _verify_store, load_budget_lock, window_cache_record
-from src.reranking.config import LEARNED_VARIANTS, WINDOW_VARIANTS, Config, Run, resolve_variant, window_policy
+from src.reranking.config import LEARNED_VARIANTS, WINDOW_ATTENTION, WINDOW_VARIANTS, Config, Run, resolve_variant, window_policy
 from src.reranking.dataset import _token_compatible
 from src.reranking.go_tokens import GoTokenBank
 from src.reranking.model import WindowReranker
@@ -30,6 +30,22 @@ _LEGACY_WINDOW_CODE = {
     "dataset.py": "13cce635aeb8614d01e8b901d501d101ca7cdb5b689cfaec331a8fdd0799c62a",
     "device_batches.py": "872c20ba74ee3533e063256c512432eaa5625547029f939ebf42c7233f4ee044",
 }
+# These releases used the same original-variant forward and window inputs.
+_PRE_WIN04_MODEL = "a37d7454d0ee10698f7f7b56294b2040a79d029a76cbdf24cf4e8ba531346041"
+_WIN01_TRAINER = "641f55dd9a2395d3ef3338854d876117917634b46880ce1b300968965c1ae3fa"
+_WIN03_TRAINER = "0cb87d062b95e7cb60cc2f44232be25aa6113e388fa8980ffac8b0beeb26cf3f"
+_PRE_WIN04_REPLAY_COMMON = {
+    "model.py": _PRE_WIN04_MODEL,
+    "retriever.py": "cb883d90d9f73361643ad175a4bb95132eca1ec0277611590190309aed6745fd",
+    "dataset.py": "575f802ebca05b72cd61eeaf4ae1b7a8d64e2dbfb84113c8cf59b712e5f71241",
+    "device_batches.py": "b0705f8427153471c49c40d04ddbef4023f677cffa74312d30df2317e9ba4600",
+}
+_PRE_WIN04_REPLAYS = (
+    {**_PRE_WIN04_REPLAY_COMMON, "trainer.py": _WIN01_TRAINER,
+     "evaluate.py": "bbf3563a41418c10822f6cefc160c3a27916b10c088d00cfac9adf2bc71a8f40"},  # f487f70
+    {**_PRE_WIN04_REPLAY_COMMON, "trainer.py": _WIN03_TRAINER,
+     "evaluate.py": "a14845b3a5bf7395afaebdb9b7151bb21266a8a3f1906800fe39eb1c301aed82"},  # 2f084d3
+)
 
 
 class Stateful(Protocol):
@@ -180,16 +196,21 @@ def _legacy_window_fingerprints(current: dict) -> dict:
     return {**current, "code": {**current["code"], **_LEGACY_WINDOW_CODE}}
 
 
+def _pre_win04_fingerprints(current: dict) -> dict:
+    return {**current, "code": {**current["code"], "model.py": _PRE_WIN04_MODEL}}
+
+
 def window_reference_path(cfg: Config, seed: int) -> Path:
-    return cfg.output.directory / cfg.output.run_id / f"window_reference.seed_{seed}.json"
+    suffix = f".{WINDOW_ATTENTION}" if cfg.variant == WINDOW_ATTENTION else ""
+    return cfg.output.directory / cfg.output.run_id / f"window_reference{suffix}.seed_{seed}.json"
 
 
-def window_reference_sources(cfg: Config, seed: int) -> dict[str, Path]:
+def window_reference_sources(cfg: Config, seed: int, variant: str = "RA") -> dict[str, Path]:
     root = cfg.output.directory / cfg.output.run_id
-    ra = root / "RA" / f"seed_{seed}"
-    evaluation = ra / "evaluation/validation/RA"
-    _require(not (ra / _PENDING).exists(), "Complete RA's pending checkpoint before checking the window reference")
-    return {"last": ra / _LAST, "best": ra / _BEST, "training_identity": ra / "training_identity.json",
+    run = root / variant / f"seed_{seed}"
+    evaluation = run / "evaluation" / "validation" / variant
+    _require(not (run / _PENDING).exists(), f"Complete {variant}'s pending checkpoint before checking the window reference")
+    return {"last": run / _LAST, "best": run / _BEST, "training_identity": run / "training_identity.json",
             "summary": evaluation / "summary.json", "predictions": evaluation / "predictions.npz",
             "budget": root / "budget_lock.json", "frozen_manifest": cfg.checkpoint.run_manifest}
 
@@ -198,10 +219,18 @@ def window_reference(cfg: Config, seed: int) -> dict:
     path = window_reference_path(cfg, seed)
     _require(path.is_file(), f"Run --stage window-check --seed {seed} first: {path}")
     reference = _read_json(path)
+    current = window_replay_code()
+    compatible = (current,) if cfg.variant == WINDOW_ATTENTION else (current, *_PRE_WIN04_REPLAYS)
     _require(reference["format"] == "mf-window-reference-v1" and reference["seed"] == seed
              and reference["raw_replay"]["passed"] is True and reference["ra_replay"]["passed"] is True
              and reference["files"] == {key: _digest(source) for key, source in window_reference_sources(cfg, seed).items()}
-             and reference["replay_code"] == window_replay_code(), "The checked RA/RAW reference or replay code changed")
+             and reference["replay_code"] in compatible, "The checked RA/RAW reference or replay code changed")
+    if cfg.variant == WINDOW_ATTENTION:
+        control = reference["ra_k3_control"]
+        sources = window_reference_sources(cfg, seed, "RA-K3")
+        _require(control["replay"]["passed"] is True
+                 and control["files"] == {key: _digest(source) for key, source in sources.items()},
+                 "The checked RA-K3 control changed")
     return reference
 
 
@@ -223,10 +252,13 @@ def _load(path: Path, context: CheckpointRun) -> tuple[dict, EpochState]:
     _require(all(isinstance(payload[key], dict) for key in ("identity", "config", "progress", "model", "optimizer", "rng")),
              f"Malformed reranker checkpoint state: {path}")
     expected = _identity(context)
-    if context.run.variant in ("RA", "RB") and "code" in context.fingerprints:
-        legacy = _legacy_window_fingerprints(context.fingerprints)
-        if payload["identity"].get("fingerprints") == legacy:
-            expected["fingerprints"] = legacy
+    if context.run.variant != WINDOW_ATTENTION and "code" in context.fingerprints:
+        compatible = [_pre_win04_fingerprints(context.fingerprints)]
+        if context.run.variant in ("RA", "RB"):
+            compatible.append(_legacy_window_fingerprints(context.fingerprints))
+        recorded = payload["identity"].get("fingerprints")
+        if recorded in compatible:
+            expected["fingerprints"] = recorded
     changed = [key for key, value in expected.items() if payload["identity"].get(key) != value]
     _require(not changed, f"Reranker checkpoint identity differs in {changed}: {path}")
     _require(_contract(payload["config"]) == _contract(context.config), f"Reranker config differs: {path}")
@@ -234,7 +266,9 @@ def _load(path: Path, context: CheckpointRun) -> tuple[dict, EpochState]:
 
 
 def _model_check(context: CheckpointRun, model: WindowReranker) -> None:
-    _require(model.pooling == context.pooling, "The reranker model uses a different variant readout")
+    aggregation = context.fingerprints.get("windows", {}).get("aggregation", "mean")
+    _require(model.pooling == context.pooling and model.window_aggregation == aggregation,
+             "The reranker model uses a different variant readout or window aggregation")
     dims = context.fingerprints["input_dimensions"]
     _require(model.residue_projection.in_features == dims["d_h"] and model.go_projection.in_features == dims["d_g"]
              and model.go_projection.out_features == context.config["model"]["hidden_dim"]

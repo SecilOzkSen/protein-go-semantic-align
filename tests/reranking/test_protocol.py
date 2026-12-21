@@ -22,6 +22,14 @@ from src.training.collate import ContrastiveEmbCollator
 
 
 class MetricsTests(unittest.TestCase):
+    def test_r0_raw_benchmark_matches_pre_win04_recording(self):
+        # Recorded from 2f084d3 with the native RAW score mapping.
+        result = metrics.evaluate_scores(np.array([[.55, -.2, .7], [.15, .5, -.3]], dtype=np.float32),
+                                         np.array([[0, 1, 1], [1, 0, 0]], dtype=np.uint8),
+                                         score_kind="raw", ks=(2,), fixed_threshold=.5)
+        self.assertAlmostEqual(result["benchmark_protein_fmax"], .7368421052631579, places=12)
+        self.assertAlmostEqual(result["benchmark_best_threshold"], .35, places=12)
+        self.assertAlmostEqual(result["benchmark_protein_pr_trapezoidal_aupr"], .34375, places=12)
     def test_top_k_keeps_full_recall_denominator_and_masks_threshold_zero(self):
         labels = np.array([[1, 0, 1, 1, 0]], dtype=bool)
         mask = np.array([[1, 1, 1, 0, 0]], dtype=bool)

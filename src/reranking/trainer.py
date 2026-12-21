@@ -15,9 +15,10 @@ import numpy as np
 import torch
 
 from src.reranking.candidates import _atomic_json, _exclusive, _json_bytes
-from src.reranking.checkpoints import (CheckpointRun, EpochState, _legacy_window_fingerprints, prepare_checkpoint_run,
+from src.reranking.checkpoints import (CheckpointRun, EpochState, _WIN01_TRAINER, _WIN03_TRAINER,
+                                       _legacy_window_fingerprints, _pre_win04_fingerprints, prepare_checkpoint_run,
                                        restore_training, save_epoch, window_reference)
-from src.reranking.config import LEARNED_VARIANTS, WINDOW_VARIANTS, Config, load_config, resolve_variant
+from src.reranking.config import LEARNED_VARIANTS, WINDOW_ATTENTION, WINDOW_VARIANTS, Config, load_config, resolve_variant
 from src.reranking.dataset import CandidateBatch, CandidateDataset, collate
 from src.reranking.device_batches import DeviceTokenBank, stage_cuda_tokens
 from src.reranking.evaluate import evaluate_variant, open_cached_token_bank, prepare_validation_dataset
@@ -30,12 +31,11 @@ from src.reranking.tracking import RunLogger
 
 _SELECTION = "benchmark_protein_fmax"
 _PAIRING_FORMAT = "mf-reranker-training-order-v1"
-_WIN01_TRAINER_SHA256 = "641f55dd9a2395d3ef3338854d876117917634b46880ce1b300968965c1ae3fa"
-_LEGACY_TRAINER_SHA256 = (
+_LEGACY_SINGLE_WINDOW_TRAINERS = (
     "91022c2a89a9417a02108b8630264da83c5b6869c5137e134d8cf65b77591e73",  # 870caf3
     "36b327a5c053995f0270193ddb46ee1998fa4424e1ca844ae025b13a8a8a4066",  # 2f6a799
-    _WIN01_TRAINER_SHA256,
 )
+_LEGACY_TRAINER_SHA256 = (*_LEGACY_SINGLE_WINDOW_TRAINERS, _WIN01_TRAINER, _WIN03_TRAINER)
 
 
 def _parameter_hash(model: WindowReranker) -> str:
@@ -71,13 +71,16 @@ def _paired_record(context: CheckpointRun, initial: dict, history: tuple[dict, .
     path = run.directory / file_name
     records = [(path, run.variant)]
     compatible = [initial]
+    if run.variant != WINDOW_ATTENTION:
+        previous = hashlib.sha256(_json_bytes(_pre_win04_fingerprints(context.fingerprints))).hexdigest()
+        compatible.extend({**initial, "input_fingerprints_sha256": previous, "trainer_source_sha256": sha}
+                          for sha in (_WIN01_TRAINER, _WIN03_TRAINER))
     if run.variant in ("RA", "RB"):
         peer = "RB" if run.variant == "RA" else "RA"
         records.append((run.directory.parent.parent / peer / run.directory.name / file_name, peer))
         legacy = hashlib.sha256(_json_bytes(_legacy_window_fingerprints(context.fingerprints))).hexdigest()
         compatible.extend({**initial, "input_fingerprints_sha256": legacy, "trainer_source_sha256": sha}
-                          for sha in _LEGACY_TRAINER_SHA256 if sha != _WIN01_TRAINER_SHA256)
-        compatible.append({**initial, "trainer_source_sha256": _WIN01_TRAINER_SHA256})
+                          for sha in _LEGACY_SINGLE_WINDOW_TRAINERS)
     order = [row["candidate_order_sha256"] for row in history]
     for existing, variant in records:
         if not existing.exists():

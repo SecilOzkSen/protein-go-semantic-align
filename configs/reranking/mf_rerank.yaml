@@ -1,4 +1,4 @@
-# Shared MF reranking pilot. Select R0, RA, RB, RRan or RA-K3 with variant.
+# Shared MF reranking pilot. Select R0, RA, RB, RRan, RA-K3 or RA-K3-attn with variant.
 # All ${...} values must be exported before loading; paths must point to the actual inputs.
 # The defaults marked "proposed" are pilot choices, not settings from the B3-FA run.
 variant: RA
