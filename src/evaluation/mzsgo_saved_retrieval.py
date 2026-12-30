@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Compute retrieval metrics from saved, audited general-test RAW scores.
+"""Evaluate audited RAW scores or prepare explicitly requested validation exports.
 
-CPU and NumPy only. No model loading, inference, score transformation,
-true-path propagation, threshold fitting, or changes to the saved inputs.
+The --raw-dir path ranks the original General universe. The validation API derives
+train-known candidates independently and uses the General linear adapter
+only for the protein benchmark. Neither path applies true-path propagation.
 """
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import csv
 import hashlib
 import io
@@ -55,6 +57,16 @@ def _validate_arrays(scores, labels):
         require(bool(((block == 0) | (block == 1)).all()), "Labels must contain only 0 or 1")
 
 
+def _ranked_rows(scores, labels):
+    """Yield stable RAW rankings. The inverse rank buffer is reused across rows."""
+    inverse = np.empty(scores.shape[1], dtype=np.int64)
+    positions = np.arange(1, scores.shape[1] + 1, dtype=np.int64)
+    for row in range(len(scores)):
+        order = np.argsort(-scores[row], kind="stable")
+        inverse[order] = positions
+        yield row, order, inverse, np.flatnonzero(labels[row])
+
+
 def compute_retrieval_metrics(scores, labels, *, ks, seen_mask=None):
     """Average per-protein target metrics without restricting ranking candidates.
 
@@ -63,7 +75,7 @@ def compute_retrieval_metrics(scores, labels, *, ks, seen_mask=None):
     """
     ks = validate_ks(ks)
     _validate_arrays(scores, labels)
-    n, g = scores.shape
+    g = scores.shape[1]
     masks = {"all": np.ones(g, dtype=bool)}
     if seen_mask is not None:
         seen_mask = np.asarray(seen_mask)
@@ -82,13 +94,7 @@ def compute_retrieval_metrics(scores, labels, *, ks, seen_mask=None):
             "mAP": 0.0, "MRR": 0.0,
             **{f"R@{k}": 0.0 for k in ks},
         }
-    inverse = np.empty(g, dtype=np.int64)
-    positions = np.arange(1, g + 1, dtype=np.int64)
-    for row in range(n):
-        # A single full-universe sort is shared by all target groups.
-        order = np.argsort(-scores[row], kind="stable")
-        inverse[order] = positions
-        positives = np.flatnonzero(labels[row])
+    for _, _, inverse, positives in _ranked_rows(scores, labels):
         if positives.size == 0:
             continue
         for k in ks:
@@ -164,6 +170,269 @@ def _sha_string(value, label):
     require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value),
             f"Missing or invalid SHA256 for {label}")
     return value
+
+
+def _go_number(value):
+    if isinstance(value, bytes):
+        value = value.decode("ascii")
+    match = re.fullmatch(r"(?:GO:)?([0-9]+)", str(value).strip(), re.IGNORECASE)
+    require(match and int(match[1]) > 0, f"Invalid GO ID: {value!r}")
+    return int(match[1])
+
+
+def _go_order(values, label):
+    require(not isinstance(values, (str, bytes)), f"Invalid {label}")
+    ids = [_go_number(value) for value in values]
+    require(len(ids) == len(set(ids)), f"Duplicate numeric GO ID in {label}")
+    return ids
+
+
+def _order_hash(ids):
+    return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+
+
+def load_validation_scope(run_manifest, *, manifest_sha256, checkpoint_sha256, root=None, reference_scope=None):
+    """Resolve the recorded training split without importing a trainer or loading weights.
+
+    Use the pinned run and checkpoint hashes from the audited inventory.
+    The checkpoint is an expected score identity, not a file opened here.
+    """
+    from src.mzsgo_fa_benchmark.fa_scoring import INPUT_CONFIG_KEYS, _input_path
+
+    path = Path(run_manifest)
+    fingerprints = {path: _fingerprint(path)}
+    require(sha256_file(path) == _sha_string(manifest_sha256, "run manifest"), "Run manifest SHA256 mismatch")
+    run = _json(path)
+    cfg, data = run["config"], run["data"]
+    branch = cfg["branch"]
+    roots = {"MF": 3674, "BP": 8150, "CC": 5575}
+    require(branch in roots and data["branch"] == branch, "Run branch mismatch")
+    recorded = data["input_sha256"]
+    files = {}
+    for key in ("train_ids", "val_ids", "annotations", "candidate_ids", "temporal_ids"):
+        source = _input_path({"cfg": cfg}, root or cfg["root"], INPUT_CONFIG_KEYS[key])
+        fingerprints[source] = _fingerprint(source)
+        require(sha256_file(source) == recorded[key], f"Training input SHA256 mismatch: {key}")
+        files[key] = source
+
+    def protein_order(key):
+        lines = files[key].read_text(encoding="utf-8-sig").splitlines()
+        return _ids([line.strip() for line in lines if line.strip()], key)
+
+    def go_set(key):
+        values = _json(files[key])
+        if isinstance(values, dict):
+            values = values.get("ids", values.get("go_ids", values.get("terms", values)))
+        require(isinstance(values, (list, dict)), f"Invalid GO list: {key}")
+        return set(_go_order(values, key))
+
+    train, validation = protein_order("train_ids"), protein_order("val_ids")
+    require(set(train).isdisjoint(validation), "Train and validation IDs overlap")
+    candidates, temporal = go_set("candidate_ids"), go_set("temporal_ids")
+    require(temporal <= candidates, "Reserved GO IDs outside candidate universe")
+    active = sorted(candidates - temporal)
+    require(active and _order_hash(active) == data["active_go_ids_sha256"], "Active GO order mismatch")
+    index = {go: i for i, go in enumerate(active)}
+    annotations = _json(files["annotations"])
+    assert_unchanged({"fingerprints": fingerprints})
+    require(isinstance(annotations, dict), "Expected a protein-to-GO mapping")
+    duplicates = Counter()
+
+    def positives(pid, split):
+        values = annotations.get(pid)
+        require(isinstance(values, list) and values, f"Missing or empty source annotation: {pid}")
+        ids = {_go_number(value) for value in values}
+        require(ids <= index.keys(), f"Annotation outside active GO universe: {pid}")
+        duplicates[split] += len(values) - len(ids)
+        return ids
+
+    counts = Counter()
+    for pid in train:
+        counts.update(positives(pid, "train"))
+    known = np.array([go in counts for go in active], dtype=bool)
+    labels = np.zeros((len(validation), len(active)), dtype=bool)
+    for row, pid in enumerate(validation):
+        labels[row, [index[go] for go in positives(pid, "validation")]] = True
+    n_source = int(labels.sum())
+    labels &= known
+    eligible = labels.any(axis=1)
+    n_pairs = int(labels.sum())
+    known_ids = [go for go in active if go in counts]
+    sizes = dict(n_train_proteins=len(train), n_val_proteins=len(validation), n_active_go=len(active),
+                 n_observed_train_go=len(known_ids), n_train_positive_pairs=sum(counts.values()),
+                 n_val_source_positive_pairs=n_source, n_val_evaluated_positive_pairs=n_pairs,
+                 n_val_filtered_positive_pairs=n_source - n_pairs)
+    for key, expected in sizes.items():
+        require(data[key] == expected, f"Run manifest count mismatch: {key}")
+    identity = dict(split="validation", run_manifest_sha256=manifest_sha256,
+                    checkpoint_sha256=_sha_string(checkpoint_sha256, "checkpoint"),
+                    annotation_sha256=recorded["annotations"],
+                    bank_sha256=_sha_string(recorded["frozen_bank"], "frozen bank"))
+    architecture = run.get("architecture", {})
+    metadata = {
+        **identity, **sizes, "scope": "validation_train_known_go", "protocol": "KG03-v1",
+        "branch": branch, "ablation_id": cfg["ablation_id"], "seed": cfg["seed"],
+        "eval_batch_size": cfg.get("eval_batch_size"),
+        "scorer_window": {key: architecture[key] for key in
+                          ("window_length", "window_stride", "mil_tau", "go_chunk_size") if key in architecture},
+        "window_layout": architecture.get("window_layout"),
+        "training_source_sha256": run.get("source_sha256"),
+        "input_sha256": {key: _sha_string(recorded[key], key) for key in (*files, "canonical_text", "frozen_bank")},
+        "active_go_ids_sha256": data["active_go_ids_sha256"], "known_go_ids_sha256": _order_hash(known_ids),
+        "validation_order_sha256": _order_hash(validation), "duplicate_annotation_entries": dict(duplicates),
+        "root_go_id": roots[branch], "root_active": roots[branch] in index, "root_train_count": counts[roots[branch]],
+        "n_eligible_proteins": int(eligible.sum()), "n_zero_known_positives": int((~eligible).sum()),
+        "n_terms_with_eval_positives": int(labels.any(axis=0).sum()),
+        "zero_positive_policy": "exclude empty proteins; retain empty terms except in macro term AP",
+        "ties": "stable active GO order for protein ranks; equal-score blocks for term AP",
+        "retrieval_denominator": "all known positives per eligible protein, including ranks above 200",
+        "label_policy": "recorded validation positives intersected with actual training positives, no propagation",
+        "true_path_applied": False, "score_kind": "raw", "benchmark_transform": "linear",
+    }
+    if reference_scope is not None:
+        for key in ("branch", "seed", "input_sha256", "validation_order_sha256",
+                    "active_go_ids_sha256", "known_go_ids_sha256"):
+            require(metadata[key] == reference_scope["metadata"][key], f"Unmatched validation scope: {key}")
+    return dict(metadata=metadata, identity=identity, protein_ids=validation, active_go_ids=active,
+                candidate_mask=known, labels=labels, eligible=eligible, train_counts=dict(counts))
+
+
+def _align_validation(scope, raw_scores, protein_ids, go_ids, identity):
+    """Validate the source order before converting it to the recorded evaluation order."""
+    for key, expected in scope["identity"].items():
+        require(identity.get(key) == expected, f"Validation score identity mismatch: {key}")
+    for key in ("branch", "ablation_id", "active_go_ids_sha256", "known_go_ids_sha256",
+                "scorer_window", "window_layout", "eval_batch_size"):
+        if key in identity:
+            require(identity[key] == scope["metadata"][key], f"Validation score identity mismatch: {key}")
+    # The existing shard reader uses 'seed' for its batch sampler, not training.
+    if "training_seed" in identity:
+        require(identity["training_seed"] == scope["metadata"]["seed"], "Training seed mismatch")
+    require(identity.get("complete", True) is True, "Incomplete validation export")
+    require(identity.get("score_kind") == "raw" and identity.get("true_path_applied") is False,
+            "Expected original, unpropagated RAW validation scores")
+    pids = _ids(protein_ids, "score protein IDs")
+    terms = _go_order(go_ids, "score GO IDs")
+    require(_order_hash(pids) == identity.get("source_protein_order_sha256"), "Score protein order mismatch")
+    require(_order_hash(terms) == identity.get("go_order_sha256"), "Score GO order mismatch")
+    require(isinstance(raw_scores, np.ndarray) and raw_scores.dtype == np.float32
+            and raw_scores.shape == (len(pids), len(terms)), "Expected float32 RAW matrix matching score IDs")
+    require(np.isfinite(raw_scores).all(), "Nonfinite validation RAW scores")
+    reference = scope["protein_ids"]
+    active = scope["active_go_ids"]
+    mask = scope["candidate_mask"]
+    known = np.asarray(active)[mask]
+    require(set(pids) == set(reference), "Missing or unexpected validation protein IDs")
+    require(set(terms) in (set(active), set(known)), "Expected the complete active or train-known GO universe")
+    row_index = {pid: i for i, pid in enumerate(pids)}
+    col_index = {go: i for i, go in enumerate(terms)}
+    rows = np.array([row_index[pid] for pid in reference])
+    cols = np.array([col_index[go] for go in known])
+    source_mask = np.zeros(len(terms), dtype=bool)
+    source_mask[cols] = True
+    return rows, cols, source_mask
+
+
+def evaluate_saved_validation(scope, *, scores_npy, data_npz, identity, check_only=False):
+    """Read the generic NPY/NPZ pair using a separately audited validation identity.
+
+    The completed export must pin both files. Do not infer provenance from a
+    filename or accept the General reader's metadata as validation evidence.
+    """
+    scores_path, data_path = Path(scores_npy), Path(data_npz)
+    files = identity.get("files")
+    require(identity.get("complete") is True and isinstance(files, dict), "Incomplete validation export")
+    fingerprints = {}
+    for path in (scores_path, data_path):
+        fingerprints[path] = _fingerprint(path)
+        require(sha256_file(path) == files.get(path.name), f"Validation input SHA256 mismatch: {path.name}")
+    scores = np.load(scores_path, mmap_mode="r", allow_pickle=False)
+    with np.load(data_path, allow_pickle=False) as saved:
+        require({"labels", "protein_ids", "go_ids"} <= set(saved.files)
+                and len(saved.files) == len(set(saved.files)), "Invalid validation NPZ fields")
+        result = evaluate_known_go_validation(
+            scope, scores, protein_ids=saved["protein_ids"], go_ids=saved["go_ids"], identity=identity,
+            source_labels=saved["labels"], check_only=check_only,
+            candidate_mask=saved["candidate_mask"] if "candidate_mask" in saved else None)
+    assert_unchanged({"fingerprints": fingerprints})
+    if check_only:
+        return None
+    result["metadata"]["score_input_sha256"] = {p.name: files[p.name] for p in fingerprints}
+    return result
+
+
+def evaluate_known_go_validation(scope, raw_scores, *, protein_ids, go_ids, identity,
+                                 source_labels=None, candidate_mask=None, check_only=False):
+    """Evaluate one audited validation matrix, never a cached list of retrieved hits.
+
+    The caller supplies the verified RAW provenance and both original ID orders.
+    All metric and bootstrap rows follow the eligible validation order. Alignment
+    indices refer to the full source matrix, including excluded proteins.
+    """
+    from src.metrics.validated_metrics import compute_term_aupr
+    from src.reranking.metrics import evaluate_scores
+
+    rows, cols, source_mask = _align_validation(scope, raw_scores, protein_ids, go_ids, identity)
+    keep, known = scope["eligible"], scope["candidate_mask"]
+    if candidate_mask is not None:
+        mask = np.asarray(candidate_mask)
+        require(mask.dtype == bool and mask.shape in (source_mask.shape, raw_scores.shape)
+                and np.all(mask == source_mask), "Known-GO candidate mask mismatch")
+    if source_labels is not None:
+        _validate_arrays(raw_scores, source_labels)
+        require(np.array_equal(source_labels[np.ix_(rows, cols)], scope["labels"][:, known]),
+                "Validation labels differ from source annotations on known GO IDs")
+    if check_only:
+        return None
+    terms = np.asarray(scope["active_go_ids"])[known]
+    pids = np.asarray(scope["protein_ids"])[keep]
+    labels = scope["labels"][np.ix_(keep, known)]
+    scores = raw_scores[np.ix_(rows[keep], cols)]
+    metadata = {**scope["metadata"], "source_protein_order_sha256": identity["source_protein_order_sha256"],
+                "go_order_sha256": identity["go_order_sha256"], "eligible_order_sha256": _order_hash(pids.tolist()),
+                "n_candidates": len(terms), "n_source_columns": len(source_mask),
+                "benchmark_grid": "0:0.01:1 inclusive, >=, first F maximum", "numpy": np.__version__,
+                "evaluator_sha256": sha256_file(Path(__file__))}
+    result = {
+        "metadata": metadata, "protein_ids": pids, "go_ids": terms, "scores_raw": scores, "labels": labels,
+        "source_rows": rows, "source_columns": cols, "source_candidate_mask": source_mask,
+        "eligible": keep, "term_ap_mask": labels.any(axis=0),
+        "train_counts": np.asarray([scope["train_counts"][g] for g in terms]),
+        "metrics": None, "bootstrap_counts": None, "per_protein": None, "top_200_go_ids": None,
+    }
+    if not len(pids):
+        return result
+
+    # Rank all known terms, including validation-negative terms. Only these
+    # two truncated metrics stop at rank 200; both retain all positives.
+    top = np.empty((len(pids), min(200, len(terms))), dtype=terms.dtype)
+    per_protein = {key: np.empty(len(pids)) for key in ("protein_mAP_full", "recall_at_200", "AP_at_200")}
+    for i, order, inverse, positives in _ranked_rows(scores, labels):
+        top[i] = terms[order[:200]]
+        ranks = np.sort(inverse[positives])
+        precision = np.arange(1, len(ranks) + 1) / ranks
+        hits = np.searchsorted(ranks, 200, side="right")
+        per_protein["protein_mAP_full"][i] = precision.mean()
+        per_protein["recall_at_200"][i] = hits / len(ranks)
+        per_protein["AP_at_200"][i] = precision[:hits].sum() / len(ranks)
+
+    # Keep the benchmark mask boolean even at threshold zero. Zeroing the
+    # excluded scores would turn them into predictions on the first grid point.
+    allowed = np.broadcast_to(source_mask, (len(pids), len(source_mask)))
+    benchmark_labels = np.zeros(allowed.shape, dtype=bool)
+    benchmark_labels[:, cols] = labels
+    benchmark = evaluate_scores(raw_scores[rows[keep]], benchmark_labels, allowed,
+                                score_kind="raw", fixed_threshold=0.0, ks=())
+    metrics = {key: float(values.mean()) for key, values in per_protein.items()}
+    metrics.update(macro_term_AP=compute_term_aupr(labels, scores),
+                   benchmark_Fmax=benchmark["benchmark_protein_fmax"],
+                   protein_PR_AUPR=benchmark["benchmark_protein_pr_trapezoidal_aupr"],
+                   benchmark_best_threshold=benchmark["benchmark_best_threshold"],
+                   benchmark_precision_at_best=benchmark["benchmark_precision_at_best"],
+                   benchmark_recall_at_best=benchmark["benchmark_recall_at_best"])
+    result.update(metrics=metrics, per_protein=per_protein, top_200_go_ids=top,
+                  bootstrap_counts=benchmark["bootstrap_counts"])
+    return result
 
 
 def load_artifacts(raw_dir):
@@ -377,13 +646,29 @@ def execute(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--raw-dir", required=True, help="Saved general-test RAW evaluation folder")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--raw-dir", help="Saved general-test RAW evaluation folder")
+    source.add_argument("--config", help="Known-GO validation config (JSON-compatible YAML)")
+    parser.add_argument("--stage", choices=("frequencies", "smoke", "score", "analyze"),
+                        help="Validation only. Explicit smoke/score may run the frozen scorer")
+    parser.add_argument("--root", help="Validation dataset root")
+    parser.add_argument("--run-id", help="One audited run ID for smoke or score")
+
+    parser.add_argument("--device", help="Device for validation smoke or missing-score export")
     parser.add_argument("--out-dir", help="New or empty output folder; default: RAW_DIR/retrieval_raw")
-    parser.add_argument("--ks", type=int, nargs="+", default=DEFAULT_KS, help="Distinct positive retrieval budgets")
-    parser.add_argument("--check-only", action="store_true", help="Verify inputs without ranking or writing output")
+    parser.add_argument("--ks", type=int, nargs="+", help="Distinct positive retrieval budgets (General only)")
+    parser.add_argument("--check-only", action="store_true",
+                        help="Check General inputs or the validation plan. With frequencies, verify actual split inputs")
     args = parser.parse_args(argv)
     try:
-        execute(args)
+        if args.config:
+            from src.evaluation.validation_exports import execute_validation
+            require(args.ks is None, "Known-GO retrieval has a fixed budget")
+            execute_validation(args)
+        else:
+            require(not (args.stage or args.root or args.device or args.run_id), "Validation options require --config")
+            args.ks = args.ks or DEFAULT_KS
+            execute(args)
     except (ValueError, OSError, KeyError, TypeError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1

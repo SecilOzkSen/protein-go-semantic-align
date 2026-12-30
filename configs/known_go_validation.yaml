@@ -1,0 +1,24 @@
+{
+  "protocol": "KG03-v1",
+  "inputs": {
+    "evaluation_contract.md": "a3a0ff45d49fac2ccadbaa93930109b00fd684e56134f31017415a002fcf2117",
+    "comparison_scope.csv": "3f6c8205eec1f14a545e6c31bcc36a4506662bf9277f774f69a0016c689078ce",
+    "frequency_groups.csv": "5b71487262a70fa8483b0b91fc4c3018a821539be6e489eb16a6ecd39d70dc77"
+  },
+  "bootstrap": {"seed": 42, "replicates": 2000, "branch_index": {"MF": 0, "BP": 1, "CC": 2}},
+  "replay": {"batches": 1, "raw_atol": 0.00001, "ks": [200]},
+  "runs": {
+    "MF-A1": "outputs/mf/b1_1_global_segments_learned_infonce_parent_off",
+    "MF-B1": "outputs/mf/b3_local_smoothmil_learned_infonce_parent_off",
+    "MF-C1": "outputs/mf/b3_local_smoothmil_learned_frequency_infonce_parent_off",
+    "BP-C1": "outputs/bp/b3_local_smoothmil_learned_frequency_infonce_parent_off",
+    "CC-C1": "outputs/cc/b3_local_smoothmil_learned_frequency_infonce_parent_off"
+  },
+  "packages": {
+    "A": "src.ablations.b1-1_global_segments_learned",
+    "B": "src.ablations.b3_local_learned",
+    "C": "src.ablations.b3_frequency_infonce"
+  },
+  "historical_config": {"MF-C1": "analysis/reference_inputs/b3_fa_mf/config.py"},
+  "saved_exports": {}
+}

@@ -133,16 +133,18 @@ def _compare(actual, expected, protein_ids, go_ids, ks, atol, mismatches):
     return float(np.max(delta)) if np.isfinite(delta).all() else None
 
 
-def _validation_preflight(cfg, protocol, bundle, resources, model, bank, device, bf16):
+def _validation_preflight(cfg, protocol, bundle, resources, model, bank, device, bf16, *,
+                          package=PACKAGE, observe_batch=None):
 
+    from time import perf_counter
     from src.datasets.residue_store import ESMResidueStore
     from src.training.collate import ContrastiveEmbCollator
 
-    trainer_path = cfg.paths.repo_root.joinpath(*PACKAGE.split("."), "trainer.py")
+    trainer_path = cfg.paths.repo_root.joinpath(*package.split("."), "trainer.py")
     trainer_hash = _digest(trainer_path)
     _require(trainer_hash == bundle["manifest"]["source_sha256"]["trainer.py"],
              "Original validation trainer source does not match the run")
-    module = importlib.import_module(PACKAGE + ".trainer")
+    module = importlib.import_module(package + ".trainer")
     _require(Path(module.__file__).resolve() == trainer_path.resolve(), "Imported the wrong validation trainer")
     trainer = module.OppTrainer
     saved_config = bundle["cfg"]
@@ -171,7 +173,7 @@ def _validation_preflight(cfg, protocol, bundle, resources, model, bank, device,
         k: {"rank_order_mismatched_proteins": 0, "membership_mismatched_proteins": 0, "examples": []} for k in ks
     }}
     report = {
-        "reference": f"{PACKAGE}.trainer.OppTrainer._score_full_go",
+        "reference": f"{package}.trainer.OppTrainer._score_full_go",
         "reference_trainer_sha256": trainer_hash,
         "checkpoint_sha256": bundle["checkpoint_sha256"],
         "go_order_sha256": protocol.manifest["go_order_sha256"], "go_order_equal": True,
@@ -186,12 +188,22 @@ def _validation_preflight(cfg, protocol, bundle, resources, model, bank, device,
         weights = trainer._aggregation_weights(reference)
     for offset in offsets:
         pids = protocol.protein_ids[offset:offset + batch_size]
+        if observe_batch:
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            started = perf_counter()
         batch = collate([{"protein_id": pid, "prot_emb": store.get(pid),
                           "pos_go_ids": sorted(protocol.references[pid])} for pid in pids])
+        if observe_batch:
+            loaded = perf_counter()
         with _scoring_context(device, bf16):
             scores, _ = trainer._score_full_go(reference, batch, segment_weights=weights)
             expected = scores.detach().float().cpu().numpy()
+        if observe_batch:
+            replayed = perf_counter()
         actual = _score_batch(model, bank, batch, device, bf16).detach().float().cpu().numpy()
+        if observe_batch:
+            observe_batch(offset, pids, actual, expected, started, loaded, replayed, perf_counter())
         delta = _compare(actual, expected, pids, bank.go_ids, ks, cfg.checks.raw_atol, mismatches)
         maximum = max(maximum, delta) if maximum is not None and delta is not None else None
         n_pairs += actual.size
